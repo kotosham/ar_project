@@ -158,15 +158,28 @@ success  = [1, 1, 1, 1, 1]
 progress = [1.00, 1.00, 1.00, 1.00, 1.00]
 ```
 
-## Final Metrics Table
+## Final Success/Progress Table
 
-| Scene | Setup | FLAT Success | FLAT Progress | FLAT D/P time (s) | VLM Success | VLM Progress | VLM D/P time (s) |
-| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | Visible / reachable | 1.00 | 1.00 | 0.48 | 1.00 | 1.00 | 1.18 |
-| 2 | Visible / unmapped | 0.20 | 0.60 | 0.38 | 1.00 | 1.00 | 1.14 |
-| 3 | Scan reveal | 1.00 | 0.90 | 0.22 | 1.00 | 1.00 | 1.16 |
-| 4 | Corridor search | 0.40 | 0.45 | 0.085 | 0.80 | 0.95 | 2.03 |
-| 5 | Semantic prompt | 0.00 | 0.25 | 0.07 | 1.00 | 1.00 | 1.35 |
+Success is reported as successful runs out of five. Progress is reported as
+`mean ± sample std` over five runs per scene.
+
+| Scene | Setup | FLAT Success, n/5 | FLAT Progress, mean ± SD | VLM Success, n/5 | VLM Progress, mean ± SD |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Visible / reachable | 5/5 | 1.00 ± 0.00 | 5/5 | 1.00 ± 0.00 |
+| 2 | Visible / unmapped | 1/5 | 0.60 ± 0.22 | 5/5 | 1.00 ± 0.00 |
+| 3 | Scan reveal | 5/5 | 0.90 ± 0.22 | 5/5 | 1.00 ± 0.00 |
+| 4 | Corridor search | 2/5 | 0.45 ± 0.27 | 4/5 | 0.95 ± 0.11 |
+| 5 | Semantic prompt | 0/5 | 0.25 ± 0.00 | 5/5 | 1.00 ± 0.00 |
+
+Processing-time means used for discussion:
+
+| Scene | Setup | FLAT D/P time (s) | VLM D/P time (s) |
+| ---: | --- | ---: | ---: |
+| 1 | Visible / reachable | 0.48 | 1.18 |
+| 2 | Visible / unmapped | 0.38 | 1.14 |
+| 3 | Scan reveal | 0.22 | 1.16 |
+| 4 | Corridor search | 0.085 | 2.03 |
+| 5 | Semantic prompt | 0.07 | 1.35 |
 
 ## Interpretation
 
