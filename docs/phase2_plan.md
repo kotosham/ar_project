@@ -1,9 +1,13 @@
-# Phase 2 - ZERO-VLM FLAT Baseline Implementation Plan
+# Historical Phase 2 Implementation Plan
 
-This document is the Phase 2 gate. It comes from the planning workflow
-(architect + adversarial critic). The critic returned `needs_revision`; the
-must-fix items below are already incorporated, so this document is the source of
-truth rather than the original plan.
+Archived design intent, retained for development traceability. The body records
+the earlier plan, not current launch instructions or verified guarantees.
+Current behavior is described in [Architecture](architecture/README.md) and
+[Modes](architecture/MODES.md); use the shared [Runbook](RUNBOOK.md).
+
+In particular, the current hardware deployment extracts frontiers on the
+laptop, uses continuous compressed RGB-D, supports saved metric target locks,
+and does not guarantee autonomous search after edge or Wi-Fi loss.
 
 ## Architecture
 

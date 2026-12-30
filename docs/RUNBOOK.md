@@ -1,63 +1,65 @@
-# RUNBOOK - Simulation and Hardware Stack Bringup
+# Runbook
 
-Short working instructions for the `robust` branch. Safety checklist before
-autonomous runs: `HIL_BRINGUP_CHECKLIST.md`. Experiment logs:
-`experiment_logs/vlm_missions/` and `experiment_logs/flat_missions/`.
+ROS 2 Jazzy, `robust` branches of both companion repositories.
+Choose **Sim or Real**, then **FLAT or VLA**. Do not mix their bringups.
 
-## 0. What Runs Where
+| Mode | Detector | Mission flag |
+| --- | --- | --- |
+| FLAT, base vision language module | Continuous tracker publishing `/target_pixel` | `false` |
+| VLA, semantic action planner | `detect_target_server` and `planner_orchestrator` | `true` |
 
-- **Raspberry Pi:** motors/CAN, RealSense, `/scan`, EKF, Nav2, `map_odom_relay`,
-  `search_coordinator`.
-- **Edge laptop:** camera relay `/camera_edge/*`, RTAB-Map SLAM, dashboard/logger,
-  detector, VLM orchestrator.
-- **FLAT:** mission is controlled by the Pi executive; VLM is not required.
-- **VLM:** the target is sent to the executive, then the executive hands off to
-  `planner_orchestrator`.
-- **The detector is required in both modes:** FLAT also uses `detect_target_server`
-  or the continuous tracker for DETECT/APPROACH.
+VLA retains `vlm` in code, launch arguments, topics, and log names.
 
-## 1. Setup and Build
+**Contents:** [Setup](#1-setup), [Sim](#2-sim), [Real](#3-real),
+[Readiness and Mission](#4-readiness-and-mission), [Logs and Diagnostics](#5-logs-and-diagnostics).
 
-One-time machine setup:
+## 1. Setup
+
+### Install and Build
+
+Place both repositories on their `robust` branches under `~/ros2_ws/src/`.
+Install ROS dependencies with `rosdep`; Sim additionally needs Gazebo Harmonic
+and `ros_gz`. The `ar_project` build includes the CAN hardware plugin even
+on a simulation host, so its CANopen build dependencies must also be installed.
+
+Laptop or simulation host:
 
 ```bash
-source /opt/ros/jazzy/setup.bash
 cd ~/ros2_ws
+source /opt/ros/jazzy/setup.bash
+rosdep install --from-paths src --ignore-src -r -y
 colcon build --symlink-install
-source ~/ros2_ws/install/setup.bash
 ```
 
-Detector venv on edge:
+Pi needs `ar_project`, its dependencies, and only `object_tracking_msgs` from
+the companion repository, not ML packages or weights:
+
+```bash
+cd ~/ros2_ws
+source /opt/ros/jazzy/setup.bash
+colcon build --symlink-install --packages-up-to ar_project search_coordinator
+```
+
+On the laptop or simulation host, create the ML environment. The PyTorch command
+below reflects the existing CUDA setup; select compatible wheels for the host.
 
 ```bash
 python3 -m venv --system-site-packages ~/.venvs/ros-jazzy-ml
 source ~/.venvs/ros-jazzy-ml/bin/activate
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
 pip install -r ~/ros2_ws/src/object_tracking/requirements.txt
+pip install git+https://github.com/ChaoningZhang/MobileSAM.git
 ```
 
-VLM credentials, only for VLM mode:
+Provision checkpoints using
+[Model Setup](https://github.com/kotosham/object_tracking/blob/robust/docs/model_weights.md).
+For VLA, create local `planner_orchestrator/vlm.env` from `vlm.env.example`
+and fill `VLM_BASE_URL`, `VLM_API_KEY`, and `VLM_MODEL`. Do not overwrite
+an existing configuration or commit credentials.
 
-```bash
-cp ~/ros2_ws/src/object_tracking/planner_orchestrator/vlm.env.example \
-   ~/ros2_ws/src/object_tracking/planner_orchestrator/vlm.env
-# Fill VLM_BASE_URL / VLM_API_KEY / VLM_MODEL.
-```
+### Prefix in Every Terminal
 
-## 2. Fast Hardware Bringup
-
-Run this first in every terminal on **Pi**:
-
-```bash
-cd ~/ros2_ws
-source /opt/ros/jazzy/setup.bash
-source ~/ros2_ws/install/setup.bash
-unset ROS_LOCALHOST_ONLY ROS_STATIC_PEERS ROS_AUTOMATIC_DISCOVERY_RANGE ROS_DISCOVERY_SERVER FASTDDS_BUILTIN_TRANSPORTS FASTRTPS_DEFAULT_PROFILES_FILE
-export ROS_DISABLE_ROS2CLI_DAEMON=1
-source ~/ros2_ws/src/ar_project/deploy/transport/transport_env.sh
-```
-
-Run this first in every terminal on the **edge laptop**:
+Run this first, then the environment-specific prefix in Sim or Real below:
 
 ```bash
 cd ~/ros2_ws
@@ -65,24 +67,110 @@ source /opt/ros/jazzy/setup.bash
 source ~/ros2_ws/install/setup.bash
 unset ROS_LOCALHOST_ONLY ROS_STATIC_PEERS ROS_AUTOMATIC_DISCOVERY_RANGE ROS_DISCOVERY_SERVER FASTDDS_BUILTIN_TRANSPORTS FASTRTPS_DEFAULT_PROFILES_FILE
 export ROS_DISABLE_ROS2CLI_DAEMON=1
+```
+
+**VLA only:** also load credentials in the terminal starting the planner
+(Sim VLA T1 or Real laptop T3):
+
+```bash
+set -a
+source ~/ros2_ws/src/object_tracking/planner_orchestrator/vlm.env
+set +a
+```
+
+## 2. Sim
+
+One Gazebo host, `use_sim_time=true`, `/odom`, simulated
+`/camera/camera/*`. No Pi hardware, RealSense driver, physical camera relay,
+or `map_odom_relay`. RTAB-Map publishes map TF directly.
+
+After the common prefix, run in every simulation terminal:
+
+```bash
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+export GZ_IP=127.0.0.1
+```
+
+Use the same `ROS_DOMAIN_ID` in all terminals. The default world
+`flat_detect.world` contains a bus billboard; use `bus` as its mission target.
+For a frontier-only world, pass
+`world:=$(ros2 pkg prefix ar_project)/share/ar_project/worlds/oscillation.world`.
+
+### FLAT
+
+**T1, base stack:** Gazebo, RGB-D, scan, SLAM, Nav2, frontiers, coordinator.
+
+```bash
+ros2 launch ar_project flat_sim_bringup.launch.py gui:=true rviz:=true
+```
+
+**T2, required continuous detector.** The current `sam_node.launch.py` does
+not forward simulation time, so start its node directly:
+
+```bash
+~/.venvs/ros-jazzy-ml/bin/python -m object_tracking.rgb_tracker_node \
+  --ros-args \
+  -p use_sim_time:=true \
+  -p model_mode:=dino_mobilesam \
+  -p tracking_mode:=continuous \
+  -p use_compressed_input:=false \
+  -p use_depth_input:=true \
+  -p depth_topic:=/camera/camera/aligned_depth_to_color/image_raw \
+  -r /image_in:=/camera/camera/color/image_raw
+```
+
+**T3, optional experiment logger:** the FLAT base launch does not start one.
+
+```bash
+ros2 run fleet_comms flat_mission_logger --ros-args \
+  -p use_sim_time:=true -p run_id:=sim_flat_bus_001
+```
+
+### VLA
+
+**T1, complete stack.** Load the VLA credentials from section 1 first.
+Do not start this together with FLAT T1; it includes the same base stack.
+
+```bash
+ros2 launch ar_project vlm_sim_bringup.launch.py \
+  start_edge:=true \
+  detector_model_mode:=dino \
+  vlm_log_run_id:=sim_vla_bus_001
+```
+
+`start_edge:=true` starts the detector and planner. Monitoring and the VLA
+logger start by default. `use_mock:=true` is for integration checks without
+Qwen, not model-performance experiments. Continue with section 4.
+
+## 3. Real
+
+Pi owns motors, RealSense, local scan, EKF, Nav2, and skills. The laptop owns
+the camera relay, RTAB-Map, frontiers, perception, monitoring, and VLA planner.
+All nodes use wall-clock time, `use_sim_time=false`.
+
+Configure [Zenoh transport](../deploy/transport/README.md) and
+[clock synchronization](../deploy/time_sync/README.md) first.
+After the common prefix, run on **both hosts in every terminal**:
+
+```bash
 source ~/ros2_ws/src/ar_project/deploy/transport/transport_env.sh
 ```
 
-### Raspberry Pi
+Complete the [Physical Validation Checklist](HIL_BRINGUP_CHECKLIST.md) before
+autonomous motion. Collision Monitor is hardware-default off; enable it with
+`use_collision_monitor:=true` on Pi T1 only after validating scan, TF, and the
+stop chain. Do not launch a second hardware instance.
 
-**Pi T1 - hardware, motors, watchdog, twist mux, `/scan`**
+### Pi, Both Modes
+
+**T1, hardware and control:**
 
 ```bash
 ros2 launch ar_project hardware_bringup.launch.py
 ```
 
-Enable Collision Monitor if needed:
-
-```bash
-ros2 launch ar_project hardware_bringup.launch.py use_collision_monitor:=true
-```
-
-**Pi T2 - RealSense RGB-D + IMU**
+**T2, RealSense:**
 
 ```bash
 ros2 launch ar_project realsense_rgbd_pi.launch.py \
@@ -90,77 +178,54 @@ ros2 launch ar_project realsense_rgbd_pi.launch.py \
   depth_module.depth_profile:=424x240x6
 ```
 
-**Pi T3 - map->odom relay**
+**T3, map correction relay:**
 
 ```bash
-ros2 run search_coordinator map_odom_relay --ros-args \
-  -p use_sim_time:=false
+ros2 run search_coordinator map_odom_relay --ros-args -p use_sim_time:=false
 ```
 
-**Pi T4 - Nav2**
+**T4, Nav2:**
 
 ```bash
 ros2 launch ar_project navigation_launch.py \
-  use_sim_time:=false \
-  odom_topic:=/odometry/filtered
+  use_sim_time:=false odom_topic:=/odometry/filtered
 ```
 
-**Pi T5 - executive / skill servers**
+**T5, coordinator and skills:**
 
 ```bash
 ros2 run search_coordinator coordinator_node --ros-args \
   -p use_sim_time:=false \
   -p approach_max_goal_step_m:=1.2 \
-  -p approach_direct_clearance_m:=0.55 \
-  -p approach_direct_if_goal_in_known_free_map:=true \
-  -p approach_allow_unknown_bounded_goal:=true \
-  -p approach_unknown_bounded_max_step_m:=0.6 \
-  -p flat_target_pixel_max_age_s:=4.0 \
-  -p flat_initial_scan_forward_wait_s:=4.0 \
-  -p flat_initial_scan_settle_s:=2.0 \
-  -p flat_initial_scan_view_detect_wait_s:=4.0
+  -p approach_direct_clearance_m:=0.55
 ```
 
-In FLAT, if the target is not found in the starting frame, the coordinator runs a
-fixed non-semantic overview `forward -> right -> left`, then switches to
-`ExploreFrontier`.
+The two approach values override node defaults for hardware. Other established
+settings are already defaults, including bounded unknown-space probes up to
+0.6 m and FLAT scan timing of 4 s initial detection, 2 s settling, and 4 s
+detection per stable view.
 
-### Edge Laptop
+### Laptop
 
-**Edge T1 - camera relay + RTAB-Map + frontiers + dashboard/logger**
+**T1, relay, SLAM, frontiers, dashboard, logger.** Select one command.
 
-For FLAT experiments:
+FLAT:
 
 ```bash
 ros2 launch ar_project edge_bringup.launch.py \
-  flat_log_run_id:=flat_scene_1 \
-  start_vlm_logger:=false
+  flat_log_run_id:=flat_scene_1 start_vlm_logger:=false
 ```
 
-For VLM experiments:
+VLA:
 
 ```bash
 ros2 launch ar_project edge_bringup.launch.py \
-  vlm_log_run_id:=vlm_scene_1 \
-  start_flat_logger:=false
+  vlm_log_run_id:=vlm_scene_1 start_flat_logger:=false
 ```
 
-Quick frontier check:
+**T2, required detector.** Select the matching mode.
 
-```bash
-ros2 node list | grep -E 'frontier_extractor|rtabmap'
-ros2 topic info /frontiers -v
-timeout 8 ros2 topic echo /frontiers --once
-```
-
-`/frontiers` in `topic list` is not proof by itself. The topic can appear only
-because `search_coordinator` subscribes to it; there must be a publisher from
-`/frontier_extractor`.
-
-**Edge T2-FLAT - continuous detector (`/target_pixel`)**
-
-FLAT expects a `/target_pixel` stream, so it uses the continuous tracker rather
-than the VLM action detector.
+FLAT, continuous target stream:
 
 ```bash
 ros2 launch object_tracking sam_node.launch.py \
@@ -172,39 +237,31 @@ ros2 launch object_tracking sam_node.launch.py \
   depth_topic:=/camera_edge/aligned_depth_to_color/image_raw
 ```
 
-After sending a FLAT mission:
+VLA, on-demand target and context detection:
 
 ```bash
-ros2 topic info /target_pixel -v
-timeout 8 ros2 topic echo /target_pixel --once
-```
-
-`/target_pixel` should have `rgb_tracker_node` as publisher.
-
-**Edge T2-VLM - action detector / Set-of-Mark**
-
-```bash
-/home/user/.venvs/ros-jazzy-ml/bin/python -m object_tracking.detect_target_server \
+~/.venvs/ros-jazzy-ml/bin/python -m object_tracking.detect_target_server \
   --ros-args \
   -p image_topic:=/camera_edge/color/image_raw \
   -p depth_topic:=/camera_edge/aligned_depth_to_color/image_raw \
   -p target_conf_default:=0.60
 ```
 
-Defaults are already encoded: `model_mode=dino`, `depth_point_strategy=nearest_mask`,
-`use_compressed_input=false`.
+The relay must be the laptop's only camera-stream ingress: keep SLAM, detector,
+and planner on local `/camera_edge/*`, not raw Pi image topics.
+The action detector needs the explicit 0.60 threshold; its bare node default
+is 0.50. The continuous tracker already defaults to 0.60.
 
-**Edge T3 - VLM orchestrator, VLM only**
+**T3, VLA planner only.** Load the VLA credentials from section 1 first.
 
 ```bash
-set -a
-source ~/ros2_ws/src/object_tracking/planner_orchestrator/vlm.env
-set +a
-
-/home/user/.venvs/ros-jazzy-ml/bin/python -m planner_orchestrator.orchestrator_node
+~/.venvs/ros-jazzy-ml/bin/python -m planner_orchestrator.orchestrator_node
 ```
 
-**Edge T4 - RViz**
+FLAT requires neither T3 nor API credentials.
+Dashboard: `http://localhost:8088`.
+
+**Optional RViz, another laptop terminal:**
 
 ```bash
 ros2 launch ar_project rviz_launch.py \
@@ -212,218 +269,69 @@ ros2 launch ar_project rviz_launch.py \
   config:=$(ros2 pkg prefix ar_project)/share/ar_project/config/rtabmap_rgbd.rviz
 ```
 
-**Edge T5 - send mission**
+## 4. Readiness and Mission
 
-```bash
-# FLAT
-ros2 run fleet_comms send_mission "chair" false
-
-# VLM
-ros2 run fleet_comms send_mission "chair" true
-```
-
-Dashboard: `http://localhost:8088`.
-
-## 3. Pre-Mission Quick Check
-
-Pi:
+Bringup timers do not guarantee readiness. Before dispatching, check these
+on the simulation host or Pi:
 
 ```bash
 ros2 lifecycle get /planner_server
 ros2 lifecycle get /controller_server
 ros2 lifecycle get /bt_navigator
-timeout 8 ros2 topic hz /scan
-timeout 8 ros2 topic hz /odometry/filtered
+ros2 topic info /frontiers -v
 ```
 
-Edge:
+Nav2 nodes must be active. `/frontiers` needs a `frontier_extractor`
+publisher; a topic name alone is not proof. Confirm fresh `/scan`, odometry,
+and map. In Real, also check fresh laptop-local RGB-D and map corrections.
+In Sim, confirm `/clock` advances.
+
+For FLAT, `ros2 topic info /target_pixel -v` must show the continuous tracker.
+Points appear only after a prompt and a valid depth-backed detection.
+For VLA, `ros2 action list` must include `/detect_target`.
+
+In a new terminal on the laptop or simulation host, use its matching prefix and
+send **one** mission. Replace `<target>` with the actual object description
+(`bus` in the default simulation):
 
 ```bash
-timeout 8 ros2 topic hz /camera_edge/color/image_raw
-timeout 8 ros2 topic hz /camera_edge/aligned_depth_to_color/image_raw
-timeout 8 ros2 topic hz /map_odom_correction
-ros2 action list | grep detect
+# FLAT
+ros2 run fleet_comms send_mission "<target>" false
 ```
-
-## 4. Fast Simulation Bringup
-
-VLM simulation:
 
 ```bash
-cd ~/ros2_ws
-source /opt/ros/jazzy/setup.bash
-source ~/ros2_ws/install/setup.bash
-export GZ_IP=127.0.0.1
-set -a; source ~/ros2_ws/src/object_tracking/planner_orchestrator/vlm.env; set +a
-
-ros2 launch ar_project vlm_sim_bringup.launch.py \
-  start_edge:=true \
-  venv_python:=/home/user/.venvs/ros-jazzy-ml/bin/python \
-  vlm_log_run_id:=sim_bus_001
+# VLA
+ros2 run fleet_comms send_mission "<target>" true
 ```
 
-Mission:
+`/seek_object` is the shared entry point. `/vlm_mission` is internal.
+Keep the physical emergency stop available; Ctrl+C in the sender is not an
+emergency stop.
 
-```bash
-ros2 run fleet_comms send_mission "bus" true
-```
+## 5. Logs and Diagnostics
 
-FLAT simulation:
-
-```bash
-ros2 launch ar_project flat_sim_bringup.launch.py
-ros2 run fleet_comms send_mission "bus" false
-```
-
-If FLAT has no frontiers, seed the map with a short rotation:
-
-```bash
-ros2 topic pub -r 10 /diff_cont/cmd_vel_unstamped geometry_msgs/msg/Twist "{angular: {z: 0.6}}" &
-sleep 5
-kill %1
-ros2 topic pub -r 10 /diff_cont/cmd_vel_unstamped geometry_msgs/msg/Twist "{angular: {z: -0.6}}" &
-sleep 5
-kill %1
-```
-
-## 5. FLAT vs VLM
-
-The operator command is the same:
-
-```bash
-ros2 run fleet_comms send_mission "<target>" <true|false>
-```
-
-- `false`: FLAT, `/seek_object allow_vlm=false`; the executive owns the mission.
-  If the target is not visible, it performs a fixed scan and then
-  `ExploreFrontier`.
-- `true`: VLM, `/seek_object allow_vlm=true`; the executive publishes the
-  instruction to internal `/vlm_mission`, and Qwen chooses actions from camera,
-  map, context marks, and memory.
-- `/vlm_mission` is a debug/internal topic; normal operators do not need it.
-- VLM requires `Edge T3`; FLAT does not require `Edge T3` or `vlm.env`.
-
-## 6. VLM Mode Behavior
-
-At each step, the orchestrator sends Qwen:
-
-- target/instruction;
-- `visible_marks`: strict target candidates eligible for `DRIVE_TO_VISIBLE`;
-- `context_marks`: office-object cues, not destinations;
-- Set-of-Mark camera frame;
-- top-down SLAM map `/map` with robot pose;
-- notes/memory: corridor scans, previous actions, Nav2 failure reasons.
-
-VLM actions:
-
-- `TURN`
-- `DRIVE_FORWARD`
-- `DRIVE_TO_VISIBLE`
-- `DETECT_ALL`, currently a refresh of the fixed DINO context vocabulary
-- `DONE`
-
-Current rule: if the target is not visible, the robot explores free corridors on
-the map. Context objects help choose between corridors but are not attraction
-points. If a target is confidently found, the orchestrator stores its map point
-and continues approach even if the object is temporarily lost from the frame.
-
-## 7. Important Parameters
-
-| Parameter | Default | Meaning |
-|---|---:|---|
-| `target_conf_default` | `0.60` | Target DINO threshold; shared by VLM action detector and FLAT continuous tracker |
-| `target_detect_conf` | `0.60` | Target threshold in orchestrator |
-| `context_detect_conf` | `0.30` | DINO context-object threshold |
-| `async_replan` | `false` | Discrete loop: drive -> stop -> observe -> think |
-| `turn_settle_s` | `2.0` | Pause after TURN before image analysis |
-| `min_effective_turn_rad` | `0.60` | Small TURNs are normalized because Nav2 may accept them without motion |
-| `initial_scan_when_target_absent` | `true` | If no target, overview: forward -> right -> left |
-| `flat_initial_scan_enabled` | `true` | FLAT baseline also scans, but without semantic VLM choice |
-| `flat_initial_scan_forward_wait_s` | `4.0` | Wait for initial target detection before FLAT scan |
-| `flat_initial_scan_settle_s` | `2.0` | Pause after FLAT scan TURN before detection |
-| `flat_initial_scan_view_detect_wait_s` | `4.0` | Wait window for fresh target after each stable scan view |
-| `continuous_inference_rate` | `0.5` | DINO/SAM rate in FLAT tracker, kept low to avoid starving RGB-D/RTAB-Map |
-| `continuous_header_max_age` | `3.5` | Do not publish `/target_pixel` if RGB header stamp is already old |
-| `approach_max_goal_step_m` | `1.2` | Bounded step toward distant/poorly mapped target |
-| `approach_direct_clearance_m` | `0.55` | Known-free radius around direct standoff point |
-| `approach_allow_unknown_bounded_goal` | `true` | Allow short cautious probe through unknown space |
-| `locked_target_approach_max_attempts` | `8` | Keep a confirmed target after temporary visual loss |
-| `vlm_timeout_s` | `30.0` | VLM response timeout |
-| `send_map` | `true` | Send map as second image |
-
-## 8. Monitoring and Logs
-
-Dashboard:
+Real edge bringup starts the selected logger; Sim VLA starts its logger, while
+Sim FLAT uses optional T3. Do not start duplicate loggers for the same file.
+Each `run_id` is the exact basename, without an added mode prefix:
 
 ```text
-http://localhost:8088
-```
-
-CLI:
-
-```bash
-ros2 topic echo /robot_health
-ros2 topic echo /vlm/activity
-ros2 topic echo /mission/status
-ros2 topic echo /planner/notes
-ros2 topic echo /frontiers
-ros2 node list
-ros2 action list
-```
-
-Persistent mission logs are started automatically from `edge_bringup.launch.py`.
-For meaningful file names, set `flat_log_run_id:=flat_scene_1` or
-`vlm_log_run_id:=vlm_scene_1`.
-
-```text
-~/ros2_ws/experiment_logs/flat_missions/<run_id>.jsonl
 ~/ros2_ws/experiment_logs/flat_missions/<run_id>.csv
-~/ros2_ws/experiment_logs/vlm_missions/<run_id>.jsonl
+~/ros2_ws/experiment_logs/flat_missions/<run_id>.jsonl
 ~/ros2_ws/experiment_logs/vlm_missions/<run_id>.csv
+~/ros2_ws/experiment_logs/vlm_missions/<run_id>.jsonl
 ```
 
-Timing fields: VLM CSV stores `latency_ms` and `time_to_first_action_s`; FLAT CSV
-stores `detector_runtime_mean_s`, `time_to_detect_s`, and `time_to_approach_s`.
-For latency comparison between modes, use VLM `latency_ms` and FLAT
-`detector_runtime_mean_s`. `time_to_detect_s` / `time_to_approach_s` include
-turns, frame settling, and waiting for a depth point.
+| Symptom | First check |
+| --- | --- |
+| No motion | Nav2 lifecycle, stop state, watchdog, `/cmd_vel_out`, optional `/cmd_vel_collision_safe`, `/diff_cont/cmd_vel`. |
+| Collision Monitor blocks turning | Its lifecycle, scan age, and camera-to-base TF before changing safety settings. |
+| RGB target but no approach | Valid aligned depth, image age, then coordinator goal-rejection and Nav2 reasons. |
+| Camera or SLAM stalls on hardware | Laptop image consumers use `/camera_edge/*`; inspect relay stamps, Pi load, network, and clock offset. |
+| `NO_FRONTIER` | Extractor publisher, unknown cells in `/map`, and frontier filters. |
+| Simulation detector drops frames | Simulation clock and camera topic configuration, not hardware image-age workarounds. |
 
-Manual loggers:
-
-```bash
-ros2 run fleet_comms flat_mission_logger --ros-args \
-  -p output_dir:=~/ros2_ws/experiment_logs/flat_missions \
-  -p run_id:=flat_scene_1
-
-ros2 run fleet_comms vlm_mission_logger --ros-args \
-  -p output_dir:=~/ros2_ws/experiment_logs/vlm_missions \
-  -p run_id:=vlm_scene_1
-```
-
-## 9. Expected Degradation
-
-If the VLM is unavailable or times out, the orchestrator opens the circuit
-breaker and switches to DEGRADED/FLAT fallback. The mission should not stop
-abruptly. If edge/Wi-Fi is lost, the Pi executive remains autonomous.
-
-## 10. Common Issues
-
-- **No `/camera_edge/*`:** check RealSense on Pi and `edge_bringup` on edge.
-- **Detector fails because of `torch`:** run it through
-  `/home/user/.venvs/ros-jazzy-ml/bin/python -m object_tracking.detect_target_server`.
-- **Detector runs but depth is missing:** check
-  `/camera_edge/aligned_depth_to_color/image_raw`.
-- **Nav2 node not found:** restart `navigation_launch.py`, then check lifecycle
-  nodes.
-- **Robot does not move:** check `/cmd_vel_out`, `/cmd_vel_collision_safe`,
-  `/diff_cont/cmd_vel`, and watchdog.
-- **Collision Monitor blocks motion:** check `/scan` timestamp,
-  `camera_link -> base_link` TF, and `/collision_monitor` lifecycle.
-- **VLM sees target but `DRIVE_TO_VISIBLE` does not move:** inspect
-  `search_coordinator` for `ABORTED` reasons: `clearance_occupied`,
-  `clearance_unknown`, `outside_map`.
-- **False target detections:** raise `target_conf_default`/`target_detect_conf`;
-  do not tune context threshold first.
-- **Map missing in VLM (`map=no`):** `/map` missing, `send_map=false`, or
-  orchestrator not launched from the venv with cv2/numpy.
-- **Gazebo SIGSEGV:** simulation only; before launch, run `export GZ_IP=127.0.0.1`.
+API fallback requires the edge process to remain alive; it is not guaranteed
+search continuation after laptop or Wi-Fi loss. Existing FLAT timing telemetry
+is not an unbiased inference benchmark. See
+[Modes](architecture/MODES.md), [Experiment Protocol](VLM_EXPERIMENT_PROTOCOL.md),
+and [Gazebo Validation](architecture/GAZEBO_WSL_TESTING.md) for details.

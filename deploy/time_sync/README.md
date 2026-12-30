@@ -1,48 +1,43 @@
-# Time Synchronization (chrony) - ROADMAP Phase 1.2 [FMEA]
+# Physical Clock Synchronization
 
-The Pi and edge host must keep their clocks synchronized well within the matching
-windows used by the stack. Otherwise TF queries, depth/color association, and
-pixel-age filtering can fail silently. chrony keeps the **relative** Pi-edge
-offset tiny by making the edge host the single time master for the whole fleet.
+Pi and laptop camera, TF, and detection stamps must share synchronized
+wall-clock time. These chrony configurations target native Linux hardware
+deployment. Gazebo uses `/clock` and `use_sim_time=true` instead; do not apply
+a physical clock remedy to simulation-time mismatches.
 
-| Window | Source | Budget |
-|---|---|---|
-| TF `transform_tolerance` | `nav2_params.yaml`, EKF | **0.2 s** |
-| depth/color matching | RealSense / RTAB-Map | **0.35 s** |
-| pixel age (detections) | `ApproachDetection` (Phase 3.4) | **1.5 s** |
+## Configuration
 
-Target: offset and RMS **<= 0.02 s** (10% of the tightest 0.2 s window). On a
-LAN with a local chrony server, sub-millisecond accuracy is typical, leaving a
-large margin.
+| Artifact | Host |
+| --- | --- |
+| `chrony-edge.conf` | Laptop time source. |
+| `chrony-pi.conf` | Pi client; replace `EDGE_HOST` with the laptop address. |
+| `check_offset.sh` | Offset check after synchronization. |
 
-## Installation Targets
-
-| Artifact | Host | Path |
-|---|---|---|
-| `chrony-edge.conf` | edge | `/etc/chrony/chrony.conf` |
-| `chrony-pi.conf` | Pi (edit `EDGE_HOST`) | `/etc/chrony/chrony.conf` |
-| `check_offset.sh` | both | run after synchronization |
+Review existing time services and preserve host-specific settings before
+replacing the system configuration. From this directory:
 
 ```bash
-# edge
-sudo cp chrony-edge.conf /etc/chrony/chrony.conf && sudo systemctl restart chrony
-# Pi (set EDGE_HOST to the edge IP first)
-sudo cp chrony-pi.conf /etc/chrony/chrony.conf && sudo systemctl restart chrony
-# proof (run on the Pi once synced)
+# Laptop
+sudo cp chrony-edge.conf /etc/chrony/chrony.conf
+sudo systemctl restart chrony
+```
+
+```bash
+# Pi, after editing EDGE_HOST
+sudo cp chrony-pi.conf /etc/chrony/chrony.conf
+sudo systemctl restart chrony
 bash check_offset.sh
 ```
 
-`chronyc sources -v` should show the edge host as the selected source (`*`), and
-`chronyc tracking` should report Last/RMS offset well below 0.02 s.
+Inspect `chronyc sources -v` and `chronyc tracking`. The supplied check targets
+offset and RMS no greater than 0.02 s; retain its output for physical tests.
+Passing configuration parsing on one host is not proof of two-host accuracy
+under load.
 
-## Verified vs. Pending
+TF tolerance, RGB-depth matching, and target-age windows are different
+parameters and vary by consumer. Do not rely on one universal freshness budget
+or enlarge those windows to hide stalled frames.
 
-- **Verified (single host, WSL):** both configurations parse without errors (`chronyd -p`).
-- **Pending (requires two hosts: Pi + edge):** measured offset proof. WSL2 time is
-  managed by the Windows host, so the real disciplining run and `check_offset.sh`
-  PASS apply to the deployed Pi-edge pair with the Phase 1.1 zenoh link running.
-  This is the Phase 1 EXIT gate for the jitter budget.
-
-> NOTE: WSL2 synchronizes its clock with the Windows host through Hyper-V. Do
-> **not** run a competing `chronyd` inside WSL during development; these
-> configurations are intended for deployed Linux Pi/edge hosts.
+WSL clock management may remain under the Windows host; do not run competing
+clock services without checking that deployment. See the
+[Real section](../../docs/RUNBOOK.md#3-real) for runtime prefixes.

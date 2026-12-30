@@ -1,6 +1,10 @@
-# VLM HIL Trials: Issue Log
+# VLA and FLAT Physical Trials: Issue Log
 
-Concise trial-and-error log for VLM/FLAT HIL testing.
+Concise trial-and-error log. Runtime `vlm` names denote the VLA ensemble.
+Entries describe successive fixes, not proof that every failure is eliminated.
+Current commands are separated into [Simulation](RUNBOOK.md#2-sim) and
+[Physical Robot](RUNBOOK.md#3-real); metrics are in the
+[Experiment Protocol](VLM_EXPERIMENT_PROTOCOL.md).
 
 Read each entry as: `symptom -> cause -> fix -> verification`.
 
@@ -10,7 +14,7 @@ Read each entry as: `symptom -> cause -> fix -> verification`.
 - Target lost after confident localization -> `target_nav_lock` continues toward
   the last confirmed point.
 - Goal inside known-free map -> direct approach.
-- Goal outside known-free map -> bounded approach.
+- Goal outside known-free map -> checked bounded approach if a valid candidate exists.
 - Bounded approach impossible -> recovery and retry locked target.
 - Target not found -> context objects are corridor cues, not destinations.
 - Invisible-target search priority: free/unknown corridor, not driving toward
@@ -93,12 +97,13 @@ ros2 topic list | grep costmap
 - Fix: run SLAM on laptop, RealSense around `6 fps`, disable heavy RViz displays.
 - Check: `topic hz` for color/depth/map/map_odom_correction.
 
-### 2.3 RTAB-Map Correction Became Stale
+### 2.3 RTAB-Map Correction Became Stale on Hardware
 
 - Symptom: dashboard shows stale `map->odom`; `/map_odom_correction age` grows.
-- Cause: RTAB-Map should not publish `map` TF directly; relay owns correction.
+- Cause: hardware map TF ownership conflicted; the Pi relay owns correction.
 - Fix: `map_odom_relay`, RTAB-Map `publish_tf_map:=false`, last-good correction.
 - Check: `/mapGraph` and `/map_odom_correction` publish.
+- Scope: simulation instead publishes RTAB-Map map TF directly, without this relay.
 
 ### 2.4 RViz Could Mislead about Local Costmap
 
@@ -226,7 +231,10 @@ ros2 topic list | grep costmap
 
 - Symptom: close furniture on the side, VLM drives forward, robot clips a table.
 - Cause: image side does not guarantee object is outside footprint.
-- Fix: close `center <0.8m` and `left/right <0.55m` block forward.
+- Earlier fix: close central or side furniture could block forward motion.
+- Revision: the side threshold was reduced from 0.55 m to 0.25 m because partial
+  side furniture otherwise prevented valid corridor exploration. These image
+  heuristics do not replace scan, footprint, or costmap checks.
 - Reaction: blocker left -> search right; blocker right -> search left.
 
 ### 5.6 Nav2 Spun near the Goal
@@ -273,8 +281,9 @@ ros2 topic list | grep costmap
 - File name equals `run_id`.
 - VLM timing: `latency_ms` for step planning and `time_to_first_action_s` from
   `mission_start` to first `step_start`.
-- FLAT decision/perception timing: `detector_runtime_mean_s` from continuous
-  tracker (`/experiment/cv_runtime`), averaged DINO+SAM time per frame.
+- FLAT telemetry: `detector_runtime_mean_s` from `/experiment/cv_runtime`.
+  No-detection calls return zero runtime and published cumulative averages are
+  averaged again, so historical values are biased, not independent frame times.
 - FLAT behavior timing: `time_to_detect_s` and `time_to_approach_s`; these
   include scan/turns and are not directly compared with VLM `latency_ms`.
 

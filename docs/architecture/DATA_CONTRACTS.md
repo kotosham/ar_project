@@ -1,173 +1,102 @@
-> **Verification corrections. These values override the body below.**
-> - **Aligned depth is 640x480, not 424x240.** With `align_depth.enable=true`, the
->   native 424x240 depth profile is reprojected into the 640x480 color grid, and
->   `target_pixel_to_goal` uses color intrinsics. A raw frame is
->   640 * 480 * 2 = 614400 B.
-> - **RVL gives about 3:1 lossless compression**, not 10-20x. Dense 640x480
->   16UC1 RVL is about **50-70 KB**; 10x+ only applies to sparse depth. Therefore
->   a depth keyframe is about 50-70 KB, a full L4 `DetectTarget` request is about
->   **75-115 KB**, DETECT peak is about 75-115 KB, and combined peak is about
->   80-130 KB. If bandwidth becomes critical, send native 424x240 and realign on
->   EDGE.
-> - **`/scan` via `depthimage_to_laserscan` is a NEW component.** It is not
->   present in the repository yet. The current `local_costmap` obstacle source is
->   PointCloud2 `/camera/camera/depth/color/points_rgbd` locally. In `robust`, this
->   is replaced by local `/scan`.
-> - **L6 `map->odom` uses `ar_project_msgs/MapOdomCorrection`** (TransformStamped
->   + covariance + seq + relocalized), not `PoseWithCovarianceStamped`.
-> - **The tightest chrony window is EKF `transform_timeout` = 0.1 s**, tighter
->   than TF 0.2 s, depth-match 0.35 s, and pixel-age 1.5 s.
-> - **The target is represented in the `map` frame**, so it depends on
->   `map_odom_relay` health. During long link loss, uncorrected odometry drift
->   makes the 3D target less accurate; limit exploration radius/time and enter
->   SAFE_STOP when the drift budget is exceeded.
-> - JPEG q80 640x480 is about 25-45 KB, or roughly 20-37x smaller than raw, not
->   15-25x.
+# Implemented Data Flow
 
-# Pi <-> PC Data Contracts
+This document describes the native physical deployment. Simulation differences
+are listed separately below. Earlier event-keyframe bandwidth estimates are not
+measurements of the current continuous RGB-D pipeline.
 
-This document describes every target-architecture data channel that crosses
-Wi-Fi between ROBOT (Raspberry Pi 5, no GPU) and EDGE/PC (GPU box). Transport is
-`rmw_zenoh` with a single `zenohd` systemd router on EDGE; fallback is Fast DDS
-LARGE_DATA + Discovery Server. Multicast is disabled, socket buffers are 12 MB,
-and all hosts use chrony. The core principle is: **the reactive loop (EKF, Nav2,
-/scan, control, safety) NEVER waits for Wi-Fi**. Only rare, small, low-rate, or
-event-driven messages cross the link. Heavy streams such as PointCloud2 and raw
-RGB/depth never cross Wi-Fi.
-
-All identifiers (topics, actions, services, node names, parameters) are in
-English. Size, bandwidth, and latency estimates target RealSense D435i profiles:
-RGB `640x480x15`, depth `424x240x15` aligned to color (`16UC1`, millimeters), as
-configured in `realsense_rgbd_pi.launch.py`.
-
-## 1. Per-Link Summary
-
-QoS abbreviations: R=Reliable, BE=Best-Effort, TL=Transient-Local, V=Volatile,
-KL=Keep-Last(N), KA=Keep-All. Latency is estimated end-to-end over Wi-Fi,
-including serialization and RTT, excluding inference/VLM time where noted.
-Clocks are synchronized by chrony, with offset much smaller than 0.2 s.
-
-| # | Channel | Direction | Interface | Message / key fields | Encoding | Size | Rate | QoS | Bandwidth | Link latency | Degradation behavior |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| **L1** | `SeekObject` | operator -> Pi | action `/seek_object` | goal: instruction, mode `{flat|vlm}`, target_desc, mission_epoch; feedback: phase, progress, committed_subgoal; result: outcome, note | CDR text | goal ~200-600 B, feedback ~150 B, result ~200 B | event, feedback 1-2 Hz | R,V,KL(10), feedback deadline 2 s | <1 KB/s | 10-40 ms | Link loss does not cancel the mission. Pi executive continues the committed subgoal; operator sees link-lost feedback timeout. |
-| **L2** | `plan-request` | Pi executive -> EDGE planner | action `/plan_request` | instruction, mission_epoch, history_digest, compact frontier list, detection summary, notes refs | CDR, compact list, no costmap | ~2-8 KB | commit-point, every 5-30 s | R,V,KL(1), deadline = measured VLM p99 | idle ~0 | 10-40 ms + VLM seconds | single-in-flight + UUID idempotency; timeout/circuit-breaker keeps executive in FLAT. |
-| **L3** | `plan-decision` | EDGE -> Pi | action result/feedback | PlanDecision with mission_epoch, plan_id, SubtaskNode tree, note_to_self, confidence, stamp | CDR structured tool call; VLM returns indices, not coordinates | ~0.5-4 KB | response to L2 | R,V,KL(1) | peak 0.5-4 KB/cycle | 10-40 ms after VLM | stale epoch is dropped; adoption only at commit point; timeout continues current subtask then degrades to FLAT. |
-| **L4** | `DetectTarget request` | Pi -> EDGE | action `/detect_target` or service | compressed RGB, compressed depth, CameraInfo optionally once, prompt, stamp, frame_id, req_id | RGB JPEG q80; depth RVL/PNG 16UC1; CDR wrapper | RGB ~25-45 KB, depth per correction above | event keyframe, 0.2-2 Hz while searching | R,V,KL(1), deadline 0.5 s | idle 0, peak ~75-115 KB/request | 30-90 ms + GPU inference | stale/lost request yields no pixel; executive continues exploration. |
-| **L5** | `DetectTarget result` | EDGE -> Pi | action result | u, v, depth_m, score, class_label, frame_id, stamp, req_id, found | CDR numeric | ~120-250 B | response to L4 | R,V,KL(1), deadline 0.5 s | <1 KB/s | 10-30 ms | req_id mismatch or stale stamp is dropped. Approach never declares reached from a stale pixel. |
-| **L6** | `map->odom correction` | EDGE SLAM -> Pi relay | topic `/map_odom_correction` | `ar_project_msgs/MapOdomCorrection`: TransformStamped + covariance + seq + relocalized | CDR, low-rate correction, not TF stream | ~350-500 B | 1-2 Hz | R,TL,KL(1), deadline 2 s | ~0.5-1 KB/s | 10-30 ms | relay holds last-good, gates jumps/covariance, drops stale stamps, rebroadcasts `map->odom` locally within transform tolerance. |
-| **H1** | Pi heartbeat | Pi -> EDGE | topic | light Header/DiagnosticStatus | CDR minimal | ~60-120 B | 2 Hz | BE,V,KL(1), deadline 1 s | <0.5 KB/s | <10 ms | EDGE marks Pi offline; mission is not affected. |
-| **H2** | EDGE heartbeat | EDGE -> Pi | topic | same as H1 | CDR minimal | ~60-120 B | 2 Hz | BE,V,KL(1), deadline 1 s | <0.5 KB/s | <10 ms | Pi marks edge unavailable, freezes SLAM corrections, and VLM mode degrades to FLAT. |
-| **H3** | planner-ready heartbeat | EDGE -> Pi | topic `/hb/planner` | state `{ready|busy|circuit_open}`, p99_ms, seq | CDR minimal | ~80-150 B | 1 Hz | BE,V,KL(1), deadline 2 s | <0.5 KB/s | <10 ms | Executive stops sending new plan requests until recovered. |
-| **L7** | notes digest | mostly local on EDGE, optional EDGE -> Pi digest | topic `/mission/notes_digest` | digest, mission_epoch, seq | CDR text | ~0.5-4 KB | rare, <=0.2 Hz | R,TL,KL(1) | <1 KB/s | 10-40 ms | If absent, executive uses only local mission state. |
-| **L8** | aggregated diagnostics | Pi <-> EDGE | topic `/diagnostics_agg` | `diagnostic_msgs/DiagnosticArray` | CDR aggregated, not raw high-rate diagnostics | ~1-4 KB | 1 Hz | R,V,KL(5), deadline 5 s | ~2-4 KB/s | 20-60 ms | Only monitoring is affected. |
-
-L4 should be an **action** rather than a service in production, because it is
-preemptable, can carry feedback, and supports UUID idempotency on mission epoch
-changes. A service is acceptable only for synchronous test stands.
-
-## 2. Keyframe and Format Decisions
-
-### 2.1 RGB Keyframe: JPEG q80, 640x480
-
-- Format: `sensor_msgs/CompressedImage`, `format="jpeg"`, q80 quality. Source is
-  the `640x480x15` color profile.
-- Why: q80 is enough for open-vocabulary detection (YOLOE/GroundingDINO) and is
-  typically 25-45 KB. q90+ increases bytes by 50-80% with little detection gain.
-- Pi encoding: libjpeg-turbo on ARM, O(W*H), about 3-6 ms on Pi 5 for 640x480.
-  This is event keyframe work, not streaming work.
-- Edge decode: O(W*H), about 1-2 ms on CPU or below 1 ms with nvJPEG.
-- No pre-send downscale: 640x480 keeps small target coverage while q80 already
-  fits the bandwidth budget.
-
-### 2.2 Depth Keyframe: RVL Preferred, PNG Fallback
-
-- Format: depth `sensor_msgs/CompressedImage`, source `16UC1` millimeters.
-- RVL is preferred for lossless 16UC1 depth. For aligned 640x480 dense depth,
-  expect about 50-70 KB. Native 424x240 may be smaller if bandwidth forces
-  realignment on EDGE.
-- PNG is the fallback: lossless but slower and often larger.
-- Raw depth and PointCloud2 never cross Wi-Fi.
-- RGB/depth frames are synchronized and carry the same stamp; the edge matches
-  them by stamp using the same tolerance family as `target_pixel_to_goal`.
-
-### 2.3 Intrinsics Once per Session
-
-`CameraInfo` is sent once at detection-session start or when the profile changes.
-On the Pi, 3D reconstruction uses the same pinhole model:
-`x=(u-cx)*d/fx`, `y=(v-cy)*d/fy`, `z=d`. The planner and detector never return
-navigation coordinates, only image-space detections and optional depth.
-
-### 2.4 CDR vs Compression, Event-Driven vs Stream
-
-- Small control/status messages use CDR without compression.
-- Only heavy L4 keyframes are compressed.
-- Everything crossing the link is event-driven or low-rate. There are no
-  continuous high-rate Wi-Fi streams.
-- Anti-stale checks are mandatory: L5 carries `stamp` + `req_id`; Approach checks
-  pixel age and detector-stream staleness at success time. L6 drops stale
-  correction stamps and gates covariance/jumps.
-
-## 3. Bandwidth and Latency Budget
-
-| State | Channels | Estimate |
-|---|---|---|
-| Idle | H1+H2+H3, L6 correction, L8 diagnostics, optional L1 feedback | ~3-6 KB/s, about 30-50 kbit/s |
-| One DETECT peak | L4 + L5 over idle | ~75-115 KB burst |
-| One PLAN peak | L2 + L3 + optional L7 | ~3-16 KB burst |
-| Combined peak | detection + replan | ~80-130 KB burst |
-
-The reactive loop is local on the Pi:
+## Camera Path on the Physical Robot
 
 ```text
-RealSense -> depthimage_to_laserscan -> /scan (local)
-EKF odom->base_link @20Hz
-map_odom_relay rebroadcasts map->odom locally
-Nav2 local costmap -> DWB controller @8-10Hz
-cmd_vel -> watchdog + Collision Monitor + CiA-402 quick-stop -> EPOS4 RT write()
+Pi RealSense
+  raw RGB and aligned depth -> local /scan and local consumers
+  compressed RGB + compressed depth + camera information
+                | Wi-Fi
+                v
+Laptop camera relay
+  /camera_edge/color/image_raw
+  /camera_edge/aligned_depth_to_color/image_raw
+  /camera_edge/color/camera_info
+                |
+                +-> RTAB-Map
+                +-> continuous FLAT tracker OR VLA action detector
+                +-> VLA camera observation
 ```
 
-The slowest link path is VLM planning in seconds, but it is never on the path
-from sensor to `cmd_vel`.
+The intended path has one laptop relay receiving the compressed camera streams
+and decoding them for local subscribers. It is a continuous stream, not a
+`DetectTarget` request containing a keyframe. The detector action request
+contains query metadata; it reads images already available on the laptop.
 
-## 4. Data That Stays Local on the Pi
+The hardware runbook requests RGB 640x480 at 6 Hz and native depth 424x240 at
+6 Hz. Alignment reprojects depth into the color grid; do not interpret native
+depth resolution as the aligned image resolution.
 
-These streams are produced and consumed only on the Pi and must not cross Wi-Fi:
+**Do not point laptop detector or SLAM nodes at Pi raw image topics.** That
+creates an additional cross-host raw subscription. RViz, debugging tools, and
+manual topic echoes can also introduce extra subscriptions. This is a launch
+convention, not a network access-control guarantee.
 
-| Data | Topic/interface | Rate | Why local |
-|---|---|---|---|
-| `/scan` | `sensor_msgs/LaserScan` | ~15 Hz | obstacle source for local costmap; generated locally from depth |
-| Full TF tree | `/tf`, `/tf_static` | 20-50 Hz | high-rate and reactive-critical |
-| `cmd_vel` | `/cmd_vel`, `/diff_cont/cmd_vel_unstamped` | 8-10+ Hz | safety-critical drive command |
-| EKF | odometry topics, `odom->base_link` | 20 Hz | real-time pose estimate |
-| control | ros2_control, EPOS4 CiA-402 SocketCAN | RT cycle | hard real-time and quick-stop path |
-| RealSense raw streams | color/depth/IMU | camera rate | only compressed event keyframes are exported |
+## Main Channels
 
-Also local: local costmap, frontier extraction, all skill action servers,
-`target_pixel_to_goal`, twist_mux, Collision Monitor, and `cmd_vel` watchdog.
+| Channel | Producer to Consumer | Representation |
+| --- | --- | --- |
+| Compressed RGB-D and CameraInfo | Pi camera to laptop relay | Compressed image transports and calibration metadata. |
+| `/scan` | Pi depth conversion to Pi Nav2 and optional Collision Monitor | `LaserScan`, generated locally. |
+| `/odometry/filtered` | Pi EKF to navigation and interested consumers | `Odometry` and local odometry TF. |
+| `/map` | Laptop RTAB-Map to navigation, approach checks, frontier extractor, planner map view | `OccupancyGrid`; free, occupied, unknown. |
+| `/map_odom_correction` | Laptop correction publisher to Pi `map_odom_relay` | `MapOdomCorrection`, gated then rebroadcast as TF. |
+| `/frontiers` | Laptop extractor to Pi exploration skill | `FrontierArray` in map coordinates. |
+| `/target_pixel` | FLAT tracker, or VLA selected-candidate bridge, to approach skill | `PointStamped`: pixel u, v, depth in metres. |
+| `/seek_object` | Mission sender to coordinator | `SeekObject` action. |
+| `/vlm_mission` | Coordinator to VLA orchestrator | Internal mission instruction. |
+| Skill actions | Executive or orchestrator to coordinator | Pose, frontier, approach, observation, stop. |
+| Health and activity | Producers to monitoring and loggers | Heartbeats, status, decisions, action results. |
 
-## 5. Budget Summary
+`map_odom_relay` uses last-good correction and freshness/jump/uncertainty gates.
+Holding the last correction cannot prevent accumulated odometry error during
+long outages. ROS TF and map traffic also crosses hosts where subscribed;
+the deployment does not isolate every non-camera stream to Pi.
 
-- RGB 640x480 JPEG q80: about **25-45 KB**, encode on Pi 5 about 3-6 ms.
-- Aligned 640x480 16UC1 RVL depth: about **50-70 KB**.
-- `DetectTarget` request: about **75-115 KB** per keyframe; result about
-  **120-250 B**.
-- map->odom correction: about **350-500 B** at 1-2 Hz.
-- Heartbeats: about **60-150 B** each at 1-2 Hz.
-- plan-request: about **2-8 KB**; plan-decision: about **0.5-4 KB**; notes digest:
-  about **0.5-4 KB**.
-- Idle cross-link: about **3-6 KB/s**. DETECT peak: about **75-115 KB**. PLAN
-  peak: about **3-16 KB**.
-- Local reactive latency budget: roughly one controller period plus EKF, and
-  independent from the link.
+## Target Geometry and Freshness
 
-Relevant files used for these contracts:
+The approach server uses camera intrinsics, pixel depth, and TF to reconstruct
+a target in `map`. In current code this is implemented in
+`search_coordinator/skills.py` and `approach_geometry.py`, not by launching the
+legacy `target_pixel_to_goal.py` node as the main mission executor.
 
-- `ar_project/scripts/target_pixel_to_goal.py`
-- `ar_project/launch/realsense_rgbd_pi.launch.py`
-- `ar_project/config/ekf_gyro.yaml`
-- `object_tracking/object_tracking/tracker_node.py`
+A timestamped pixel is not proof of a new inference. VLA can republish a
+selected candidate while a skill runs; repeated messages must not be interpreted
+as independent detections. The two-call target confirmation filter likewise
+does not explicitly require different source image timestamps.
 
-Custom `.action/.srv/.msg` files were not present when this architecture note was
-written. `SeekObject`, `PlanRequest`/`PlanDecision`, `DetectTarget`,
-`DetectionResult`, and `FrontierCandidate` must be created on `robust` if not
-already implemented.
+Once metric localization has established a saved target and final standoff
+pose, approach can continue without fresh visual confirmation at every segment.
+Otherwise, a stale or depth-invalid detection must not create a new goal.
+
+## Physical Transport and Clock
+
+Use the same [Transport Configuration](../../deploy/transport/README.md) on Pi
+and laptop. The primary deployment uses `rmw_zenoh_cpp` with a configured
+router; [chrony](../../deploy/time_sync/README.md) aligns wall-clock timestamps.
+QoS profiles live in `fleet_comms`; exact tolerances are node parameters, not
+universal end-to-end guarantees.
+
+Measure bandwidth, delay, dropped frames, sensor age, and host load on the
+actual link. Compression ratios and model timings depend on image content and
+hardware; no fixed Wi-Fi capacity budget is established by these documents.
+
+## Simulation Is Different
+
+The [Sim section](../RUNBOOK.md#2-sim) uses one host and Gazebo
+`/clock`. Perception consumes local simulated `/camera/camera/*` raw topics.
+RTAB-Map publishes map TF directly; no physical relay is added. The simulation
+base provides `/odom`, not the hardware EKF topic. Single-host topic delivery
+does not validate physical Wi-Fi or camera timing.
+
+## Failure Boundary
+
+The reactive command chain is local to Pi, but full search depends on the
+laptop's map, perception, and frontier outputs. API fallback inside a live
+orchestrator and loss of the entire edge host are different failure cases.
+Collision Monitor is configurable and hardware-default off; freshness and stop
+behavior require [physical validation](../HIL_BRINGUP_CHECKLIST.md).

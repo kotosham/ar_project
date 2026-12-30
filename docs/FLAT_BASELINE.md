@@ -1,83 +1,41 @@
-# FLAT Baseline (Phase 2.10) - Frozen Gate
+# Historical FLAT Integration Baseline
 
-FLAT autonomy without VLM (zero-VLM) follows:
+This is an earlier simulation gate record, not the current runbook or the
+five-scene physical evaluation. Use the shared runbook's
+[Sim](RUNBOOK.md#2-sim) and [Real](RUNBOOK.md#3-real) sections and the
+[Experiment Protocol](VLM_EXPERIMENT_PROTOCOL.md).
 
-```text
-instruction -> SEARCH (frontiers) -> DETECT (detector -> /target_pixel) -> APPROACH (Nav2)
-```
+## Recorded Checks
 
-The executive is the `search_coordinator` SeekObject FSM. This document records
-the measured baseline used as a gate for later phases: no phase may trust the
-robot with autonomous motion until FLAT is considered reliable.
+- The consolidated simulator launched Gazebo, RTAB-Map, Nav2, frontier extraction, and the coordinator.
+- A rotation seed in a bounded world produced 22 frontiers.
+- A prior seeded FLAT search, detection, and approach cycle completed using YOLOE and Nav2.
+- Logic tests covered frontier hysteresis, mission reset, and stale requests.
 
-Source tags:
+The base simulator did not include a continuous target detector. A standalone
+`DetectTarget('bus')` response validated the action detector, not the complete
+FLAT continuous-target path.
 
-- **[live-2026-06]**: current session
-- **[prior]**: earlier seeded run with real YOLOE + Nav2
-- **[unit]**: logic-only test
+## Historical Timing Observations
 
-## Collected Scenario
+| Observation | Recorded Value | Scope |
+| --- | --- | --- |
+| Warm YOLOE detector | Approximately 25 ms | Earlier backend observation, not current DINO telemetry. |
+| Cold load and prompt change | Approximately 5.6 s and 0.87 s | Loading and reconfiguration, not steady inference. |
+| One frontier transfer | Approximately 13.4 s | One seeded navigation run. |
+| Reaction and approach | Approximately 20 s total | One seeded completion. |
 
-- `flat_sim_bringup.launch.py` starts the whole FLAT stack in one command:
-  simulation -> RTAB-Map -> Nav2 -> `frontier_extractor` + coordinator, all on
-  simulation time. **[live-2026-06]**
-- Executive starts cleanly with skills:
-  `approach_detection`, `explore_frontier`, `get_observation`, `go_to_pose`,
-  `stop`; epoch 0.
-- Bounded worlds need one motion seed so SLAM produces unknown cells and
-  frontiers. A zero-net rotation seed produced **22 frontiers**. **[live-2026-06]**
+These numbers are not matched Pi performance or a standardized comparison with
+the later physical scenes.
 
-## Measured Action Baseline
+## Integration Issue and Limits
 
-| Action | Metric | Source |
-|---|---|---|
-| `t_detect` | YOLOE ~25 ms warm, ~5.6 s cold load, ~0.87 s on prompt switch | [prior] |
-| `t_detect` | `DetectTarget('bus')`: FOUND, conf 0.916, depth 1.68 m, tens of ms warm | [live-2026-06] |
-| `t_search` | ~13.4 s for one frontier transfer to centroid | [prior, Nav2 active] |
-| `t_approach` | ~6 s reaction + ~12 s drive, about 20 s total; mission SUCCEEDED | [prior, seeded] |
-| VLM planning tick, reference only | ~2 s/step with async replan | [live-2026-06] |
+On a resource-limited WSL host, Nav2 activation was incomplete when exploration
+started. `terminal=no_server` caused valid frontiers to be treated as failed.
+The case motivated checking lifecycle readiness separately from launch timers.
 
-## EXIT Evidence
-
-- **Find + approach in pure FLAT**: full SEARCH -> DETECT -> APPROACH -> DONE
-  cycle succeeded in the seeded prior run with real YOLOE and active Nav2. In
-  this session, SEARCH was validated live; motion was limited by a Nav2 activation
-  issue described below.
-- **No frontier oscillation**: executive selects frontiers by score, holds/blacklists
-  them, and does not ping-pong. Unit hysteresis tests confirm no switch below
-  margin and switch only when score beats margin and dwell time is satisfied.
-- **Instruction change resets mission**: unit tests confirm epoch increment turns
-  in-flight UUIDs into stale zombies and clears `RequestDedup`; prior smoke test
-  confirms SeekObject preemption.
-- **Baseline frozen**: this document is the gate record.
-
-## Known Issue
-
-In consolidated `flat_sim_bringup` on a resource-limited WSL host (3.5 GiB), the
-Nav2 lifecycle did not finish activation before executive motion began. Each
-`explore_frontier` transfer returned `terminal=no_server`, and the skill
-incorrectly blacklisted several valid frontiers as unreachable. The executive
-logic otherwise behaved correctly.
-
-Fix direction: treat `no_server` as a temporary Nav2-not-ready failure and wait
-or retry instead of blacklisting, and/or make mission start depend on Nav2
-readiness. On hardware with enough resources, Nav2 should activate before the
-mission.
-
-## Note on Pi-Class Profiling
-
-Real CPU/frequency/latency numbers for **Pi 5 / 4 GB** are measured during
-hardware bringup (see `HIL_BRINGUP_CHECKLIST.md` section E). Numbers here are
-Gazebo-on-WSL algorithmic timings, not Pi silicon timings.
-
-## Embodied vs Robust
-
-- **`t_search`**: embodied searches by rotating in place until the target enters
-  the FOV. robust uses frontier transfers that move through space. A single
-  embodied "look" is faster, but it cannot find targets outside the initial FOV
-  or behind geometry. robust improves reliability.
-- **`t_detect`**: same backend, about 25 ms warm.
-- **`t_approach`**: comparable geometry and Nav2 stack, but robust adds a
-  freshness gate to prevent false `reached` from stale pixels.
-- **Summary**: robust trades some raw search speed for actual space coverage,
-  stale-target protection, anti-oscillation, and seamless VLM-to-FLAT fallback.
+The current FLAT implementation additionally has an initial scan and metric
+target memory. Historical claims of freshness-only success or seamless
+VLA-to-FLAT operation after edge loss do not describe all current paths; see
+[Modes](architecture/MODES.md). Real CAN, braking, and cross-host failure tests
+require physical validation.

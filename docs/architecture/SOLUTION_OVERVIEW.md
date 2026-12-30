@@ -1,107 +1,73 @@
-# Solution Architecture Diagram
+# Object-Search Pipeline
 
-This is an end-to-end overview of the system: what runs where, how nodes are
-connected, and how `flat` differs from `vlm`. Mode details are in
-[MODES.md](MODES.md); topic contracts and QoS are in
-[DATA_CONTRACTS.md](DATA_CONTRACTS.md) and [../qos_policy.md](../qos_policy.md);
-bringup instructions are in [../RUNBOOK.md](../RUNBOOK.md) for hardware and
-[../../docker/README.md](../../docker/README.md) for PC Docker.
+See [Architecture](README.md) for host placement and [Modes](MODES.md) for
+policy details. Commands are separated into [Simulation](../RUNBOOK.md#2-sim)
+and [Physical Robot](../RUNBOOK.md#3-real).
 
-## Three Layers
+## Mission Entry
 
-```mermaid
-flowchart TB
-  VLM["External VLM API<br/>OpenAI-compatible · qwen3-vl"]
+The operator sends a `SeekObject` request using `fleet_comms send_mission`.
+Its mode flag selects FLAT (`false`) or VLA (`true`); the exact command is in
+the [runbook](../RUNBOOK.md#4-readiness-and-mission).
+In VLA, the coordinator forwards the instruction
+through internal `/vlm_mission`. The raw request, resolved target, detector
+phrases, mission epoch, and request identifier support traceability.
 
-  subgraph EDGE["EDGE - GPU PC"]
-    ORCH["planner_orchestrator<br/>VLM client · replan-every-N<br/>circuit-breaker -> FLAT"]
-    DET["detect_target_server<br/>DINO+MobileSAM · Set-of-Mark<br/>target + fixed context vocab · depth"]
-    SLAM["RTAB-Map SLAM<br/>RGB-D · /map · map->odom"]
-  end
+## Perception
 
-  subgraph PI["ROBOT - Raspberry Pi 5 · real time"]
-    EXEC["search_coordinator (executive)<br/>SeekObject FSM · mission epoch<br/>skills: ExploreFrontier · GoToPose · ApproachDetection · GetObservation · Stop<br/>+ frontier_extractor"]
-    NAV["Nav2<br/>NavFn + DWB · costmaps · /scan"]
-    RELAY["map_odom_relay<br/>last-good · gated"]
-    CTRL["ros2_control<br/>EPOS4 / CiA-402 · CAN"]
-    SENS["RealSense + /scan<br/>depthimage_to_laserscan"]
-    SAFE["SAFETY<br/>Collision Monitor · cmd_vel watchdog · quick-stop · EKF"]
-  end
+FLAT runs a continuous text-conditioned tracker. A detected mask with usable
+aligned depth produces `/target_pixel`, where `x,y` are image coordinates and
+`z` is depth in metres. No valid depth means no usable metric target, even if
+the RGB detector found the correct object.
 
-  ORCH <==>|"frame + options <-> atomic action · HTTPS"| VLM
-  EXEC -->|"camera (compressed)"| DET
-  DET -->|"/target_pixel · Candidate[]"| EXEC
-  SLAM -->|"MapOdomCorrection"| RELAY
-  EXEC -.->|"/vlm_mission handoff · allow_vlm=true"| ORCH
-  ORCH -.->|"skill goals · vlm only"| EXEC
-  SENS --> SLAM
-  SENS --> NAV
-  EXEC --> NAV
-  RELAY --> NAV
-  NAV --> SAFE
-  SAFE --> CTRL
-```
+VLA requests target detections and, when needed, fixed-vocabulary office context
+through `DetectTarget`. Numbered Set-of-Mark candidates, an annotated frame,
+a map view, history, and notes form the planning observation. Target candidates
+and context marks have different roles: only the former are approach targets.
+A confirmation filter compares repeated detector responses; it does not enforce
+different camera timestamps for the two calls.
 
-- **External VLM API** is a separate OpenAI-compatible service (`qwen3-vl`) that
-  we do not host. Credentials come from environment variables (`VLM_BASE_URL`,
-  `VLM_API_KEY`, `VLM_MODEL`).
-- **EDGE (GPU PC)** handles heavy perception and planning: `detect_target_server`
-  (DINO+MobileSAM in a CUDA torch venv, returning `Candidate[]` and Set-of-Mark
-  frames), `RTAB-Map` RGB-D SLAM (`/map` and `map->odom` correction), and
-  `planner_orchestrator` (VLM HTTP client, only in `vlm` mode).
-- **ROBOT (Raspberry Pi 5)** owns the real-time loop: `search_coordinator`
-  executive (`SeekObject` FSM + five idempotent skill servers +
-  `frontier_extractor`), light Nav2, `ros2_control` hardware interface
-  `embodied_robot_system` (EPOS4/CiA-402 over SocketCAN), RealSense, local
-  `/scan`, `map_odom_relay`, and the **SAFETY** layer.
+## When the Target Is Absent
 
-## Edge-Pi Link
+Both modes support an initial overview: forward, right, then left. The
+opposite-side sweep is split through the forward heading to reduce the ambiguity
+of a single 180-degree pose goal. After a turn, frame settling precedes detection.
 
-The cross-link runs over **Wi-Fi through `rmw_zenoh`** with one zenoh router on
-the edge host; configs live in [../../deploy/transport/](../../deploy/transport/).
-Each exchange point uses a named QoS profile from `fleet_comms/qos.py`
-(`control_cmd`, `detection_stream`, `correction_lowrate`, `media_besteffort`,
-`liveliness_status`). The full map is documented in
-[../qos_policy.md](../qos_policy.md). Raw depth and PointCloud2 do **not** cross
-Wi-Fi; only compressed frames and metadata do. Host clocks are disciplined by
-`chrony` ([../../deploy/time_sync/](../../deploy/time_sync/)).
+FLAT then selects geometric frontiers from the SLAM occupancy grid. VLA uses
+free corridors as the main exploration substrate and context objects to rank
+plausible directions. It records observations by scan view. Context furniture
+is not a destination to approach merely because it resembles the target's
+environment.
 
-**Single camera channel (anti-fan-out).** The camera crosses Wi-Fi exactly once:
-the Pi publishes `compressed` JPEG, `compressedDepth`, and `camera_info`; on the
-edge, `edge_camera_relay.launch.py` is the **only** Wi-Fi camera subscriber. It
-decompresses once and republishes edge-local `/camera_edge/*` streams. SLAM,
-detector, and VLM orchestrator subscribe only to `/camera_edge/*`, so additional
-edge consumers cost **zero** extra link bandwidth. Direct edge subscriptions to
-`/camera/camera/*` are forbidden because each opens its own stream from the Pi,
-potentially raw in the worst case.
+The model receives robot pose on the map and image-side descriptions of marks.
+Corridor summaries combine these observations; they are not a complete
+object-level semantic map with independently localized context objects.
 
-## Two Modes, One Execution Substrate
+## When a Target Is Localized
 
-The executive and safety layer on the Pi are the **only** real-time execution
-loop. Modes differ only in the source of subgoals:
+The approach skill transforms pixel, depth, and camera intrinsics into a target
+point in `map`, then computes a standoff pose. If that pose passes known-free
+checks, Nav2 receives it directly. Otherwise, a bounded candidate is searched
+and checked. Limited unknown-space probes are configurable; occupied and
+out-of-map candidates remain invalid.
 
-- **`flat`** (solid arrows): the executive is autonomous. The FSM runs
-  `SEARCH -> DETECT -> APPROACH` without network or VLM. This is the permanent
-  fallback.
-- **`vlm`** (dashed arrows): `planner_orchestrator` decomposes the instruction
-  into atomic actions and dispatches them to the **same FLAT skills**. Plans are
-  adopted only at safe commit points; if the VLM times out or fails,
-  `DegradationLatch` returns the system to `flat` seamlessly.
+A successful bounded step means that an intermediate pose was reached, not that
+the mission is complete. Both modes can retain a metric target lock and retry
+toward the final goal after the object leaves view. A purely visual target memory
+is weaker: it can guide reacquisition but is not a substitute for depth.
 
-**Invariant:** the VLM is never on the reactive path. The FLAT loop and SAFETY
-(Collision Monitor, `cmd_vel` watchdog, CiA-402 quick-stop, EKF) operate
-independently from the planner.
+Nav2 may route around obstacles when a path exists. No policy can promise
+arrival "by any means": unreachable goals, stale localization, or exhausted
+recovery budgets must remain explicit failures.
 
-## Docker Mapping
+## Completion and Evidence
 
-[`docker/`](../../docker/README.md) containerizes these layers for PC execution:
+Arrival at a saved final approach pose can be accepted without a new close-up
+detection, because the object may no longer fit in the camera frame. This
+criterion still depends on the original detection and localization being valid.
+An automatic `DONE` event is not independent proof of semantic success.
 
-| Container (profile) | Diagram layer | Contents |
-|---|---|---|
-| `sim` (`--profile sim`) | full robot stack in simulation | Gazebo + `flat_sim_bringup`: sim -> RTAB-Map -> Nav2 -> executive in one process, without real CAN/RealSense |
-| `detector` (`--profile edge`) | `detect_target_server` (GPU) | DINO+MobileSAM in a torch venv, weights/cache mounted, `--gpus all` |
-| `orchestrator` (`--profile edge`) | `planner_orchestrator` | VLM client, credentials from `vlm.env` |
-
-The real **ROBOT (Pi)** layer with CAN/EPOS4/RealSense cannot be reproduced in
-Docker on a PC; it requires physical hardware. On a PC, the `sim` container
-replaces it.
+Mission logs preserve decisions, action results, and timing. Human observation
+supplies ground-truth success and progress labels in the physical evaluation.
+See the [Experiment Protocol](../VLM_EXPERIMENT_PROTOCOL.md) for results and
+measurement limitations.

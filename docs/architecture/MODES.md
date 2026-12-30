@@ -1,203 +1,94 @@
-# Operating Modes: `flat` and `vlm`
+# Operating Modes and Execution Policy
 
-## 1. One Execution Substrate, Two High-Level Controllers
+The scientific comparison is between the FLAT vision language module and the
+modular VLA system. The implementation names the latter `vlm`; do not rename
+existing APIs or logs when interpreting the results.
 
-The system has exactly one execution substrate: the reactive loop on Raspberry
-Pi 5 (EKF -> light Nav2 with NavFn+DWB -> `ros2_control` `diff_cont` ->
-`EmbodiedRobotSystem` for EPOS4/CiA-402 over SocketCAN) plus the safety layer and
-idempotent skill servers:
+## Shared Substrate
 
-- `ExploreFrontier`
-- `GoToPose`
-- `ApproachDetection`
-- `GetObservation`
-- `Stop`
+Both modes use `search_coordinator` skills and Nav2: `ExploreFrontier`,
+`GoToPose`, `ApproachDetection`, `GetObservation`, and `Stop`. On the robot
+these execute on Pi; in simulation they execute on the Gazebo host.
+[Simulation](../RUNBOOK.md#2-sim) and [Real-Robot](../RUNBOOK.md#3-real)
+bringups differ in clock, sensors, TF ownership, and image distribution.
 
-This substrate is always owned by **Search Coordinator**, the executive FSM/BT
-running on the Pi.
-
-The modes differ only by the **source of subtasks**:
-
-- **`flat`**: the executive is the only decision maker. It receives one object
-  description and runs `search -> detect -> goal -> drive` with zero dependency
-  on the VLM.
-- **`vlm`**: Planner Orchestrator runs above the executive on the edge/PC as a
-  light async HTTP client to an **external OpenAI-compatible VLM API**
-  (Qwen3-VL-30B-A3B or similar). It does not drive the robot directly and does
-  not output navigation coordinates. It decomposes the high-level instruction
-  into FLAT-solvable subtasks and periodically replans from mission history.
-
-Invariant: **the VLM is never on the reactive path**. FLAT and safety run in real
-time independently from the planner. A new VLM plan is accepted only at a safe
-**commit point**. Therefore `vlm` is an extension over `flat`, and `flat` is the
-permanent degradation fallback for `vlm`.
+## FLAT
 
 ```text
-EDGE/PC
-  Planner Orchestrator (VLM, async, seconds)
-  notes/summary buffer, semantic memory
-      |
-      | subtask = FLAT skill, accepted only at commit point
-      v
-ROBOT / Pi
-  Search Coordinator (executive FSM/BT)
-  ExploreFrontier, GoToPose, ApproachDetection, GetObservation, Stop
-  target_pixel_to_goal, Nav2, EKF, SAFETY
+request -> target prompt -> initial detection window
+        -> fixed scan if needed -> geometric frontier exploration
+        -> depth-backed target -> approach -> final arrival or failure
 ```
 
-## 2. `flat` Mode
+FLAT uses the continuous tracker, not the action detector alone. It has no
+semantic request resolver or Qwen corridor ranking. Frontier extraction uses
+free cells bordering unknown space in the SLAM `/map`, with clustering,
+size/distance scoring, hysteresis, and failed-goal handling. This is a geometric
+policy, not literal random sampling.
 
-### 2.1 Purpose and Behavior
+The initial overview defaults to right 90 degrees, left 90 degrees back to
+forward, then left 90 degrees to the opposite side. A target can interrupt it.
+The coordinator waits for settling and a detection window at each view.
 
-Input: one textual target description. The goal is to find and approach the
-object described by the prompt.
+A usable point starts approach. `flat_target_lock` preserves the metric target
+after a bounded step; visual loss alone must not erase it. Without valid depth,
+an RGB box cannot establish that lock. False detections with plausible depth
+can still produce a wrong goal and automatic success.
 
-1. **SEARCH**: local frontier exploration. Search Coordinator extracts frontiers
-   locally from the costmap, selects one with hysteresis, and drives there using
-   `ExploreFrontier`.
-2. **DETECT**: the edge open-vocabulary detector compares the prompt with the
-   current frame and publishes the target pixel (`/target_pixel`) and optional
-   mask/candidates.
-3. **pixel -> 3D goal**: `target_pixel_to_goal` computes the metric target from
-   pixel + local aligned depth. The planner/detector never creates navigation
-   coordinates.
-4. **DRIVE**: Nav2 drives to the goal. The obstacle source is local `/scan` from
-   `depthimage_to_laserscan`; raw depth and PointCloud2 never cross Wi-Fi.
-5. **ARRIVE / LOST**: success when the approach goal is reached; if detection is
-   lost/stale, return to SEARCH.
+## VLA, Runtime Mode `vlm`
 
-### 2.2 FSM
+The orchestrator first asks the model to distinguish a concrete object name
+from an indirect description and to generate detector-friendly search phrases.
+No per-class synonym table is needed for this semantic resolution.
 
-```text
-IDLE
-  prompt set
-  v
-SEARCH --frontiers exhausted/timeout--> FAILED
-  detection valid
-  v
-DETECT/CONFIRM --pixel stale/lost--> SEARCH
-  stable 3D goal
-  v
-APPROACH --Nav2 succeeded + detection fresh--> ARRIVED
-APPROACH --Nav2 aborted or stream stale--> SEARCH
+Each planning observation can include the target, Set-of-Mark image, strict
+target marks, context marks, rendered map with robot pose, scan summaries,
+history, and skill outcomes. The model-facing vocabulary is:
 
-From any state: Stop / preempt / fault -> SAFE_STOP -> IDLE
-```
+| Action | Meaning |
+| --- | --- |
+| `TURN` | Select a relative viewing-angle change. |
+| `DRIVE_FORWARD` | Select a displacement along the current heading, executed as a checked pose goal. |
+| `DRIVE_TO_VISIBLE` | Approach an eligible target mark. |
+| `DETECT_ALL` | Refresh the fixed DINO scene-context vocabulary. |
+| `DONE` | Propose mission completion. |
 
-FMEA-critical transition: during `APPROACH`, the executive must check detector
-freshness at the success latch. It is forbidden to report `reached` from a stale
-pixel. Close-range target loss after a confirmed final approach pose is handled
-by the target lock/last-confirmed-goal logic rather than by stale-pixel success.
+Qwen does not output velocity commands or arbitrary map coordinates. The
+default loop is discrete: observe, plan, execute, settle if needed, observe
+again. `async_replan=false` is the default; asynchronous replanning remains an
+optional implementation path, not the documented experiment default.
 
-### 2.3 Frontier Hysteresis
+## Deterministic Actions and Guards
 
-To avoid oscillation between similar frontiers:
+These mechanisms are part of the system, not independent model reasoning:
 
-- **score margin**: switch to a new frontier only when
-  `score(new) > score(current) + margin`.
-- **min dwell**: after committing to a frontier, keep it for at least `min_dwell`
-  unless it becomes unreachable or exhausted.
+| Mechanism | Effect |
+| --- | --- |
+| Initial scan | Generates the structured overview when no actionable target is available. |
+| Candidate and action validation | Rejects nonexistent marks, invalid arguments, and context-as-target requests. |
+| Target preference and edge handling | Can replace exploration with approach or a viewpoint correction for an eligible target. |
+| Visual target recovery | Uses a recent confirmed observation to guide reacquisition within its recovery limits. |
+| Metric target lock | Retries the saved map point without requiring the object to remain visible; `DRIVE_TO_LOCKED_TARGET` is internal, not a Qwen action enum. |
+| Blocked-target recovery | Repositions or reveals map before retrying the saved target, within a finite budget. |
+| Exploration and anti-oscillation policy | Can replace repetitive turns or unsuitable probes; context marks are cues, not destinations. |
+| Minimum effective turn | Normalizes high-level turns smaller than 0.60 rad; it does not change Nav2's low-level angular corrections. |
+| Completion guard | Rejects premature `DONE`; final-pose arrival and saved-target state can establish completion without a fresh close-up box. |
 
-This is local Pi logic and applies in both modes.
+The planner rationale and final executed action can differ. Inspect action
+sources, guard rationales, and skill results when analysing a run. In particular,
+a known-free pose test does not override Nav2 costmap or collision checks.
 
-### 2.4 Common Skill Dictionary
+## Degradation Boundaries
 
-| Skill | Purpose |
-|---|---|
-| `ExploreFrontier` | Explore the selected local frontier. |
-| `GoToPose` | Drive to a pose through Nav2. |
-| `ApproachDetection` | Approach a detected target using pixel -> 3D geometry and freshness checks. |
-| `GetObservation` | Capture an observation for VLM/detector at a safe point. |
-| `Stop` | Safe stop / preempt current subtask. |
+Timeouts and the circuit breaker can make the edge orchestrator select its
+local `MockVlmClient` fallback policy. This is not equivalent to transferring
+ownership to the standalone Pi FLAT mission FSM.
 
-All skill servers are preemptable, feedback-carrying, and UUID-idempotent. Search
-Coordinator is the only consumer of decisions and always holds a committed
-subgoal plus a default productive action, so lack of new commands never causes
-idle behavior.
+Local drive control and obstacle processing need not wait for an API response.
+However, terminating the laptop or losing Wi-Fi removes detector, SLAM, and
+frontier updates. A retained map correction or active Nav2 goal does not
+guarantee continued accurate search. Validate stopping, freshness, recovery,
+and cancellation on the physical system rather than assuming seamless fallback.
 
-## 3. `vlm` Mode
-
-### 3.1 Orchestrator Loop
-
-Planner Orchestrator implements an anytime/async loop:
-
-1. **Decompose**: high-level instruction -> sequence/tree of subtasks where each
-   subtask is one FLAT skill.
-2. **Dispatch**: current subtask is sent to the FLAT executive as a normal
-   idempotent skill goal. The robot executes reactively without waiting for VLM.
-3. **Replan**: periodically and asynchronously compute a next plan from mission
-   history and notes. The plan is adopted only at a commit point.
-
-The VLM output is structured as enum/tool-call style decisions. It selects only
-from real available options, such as `frontier_id`, `mark_id`, or an allowed
-atomic action. It does not invent coordinates.
-
-### 3.2 Notes / Summary Buffer
-
-Frames are expensive to store and resend. Instead, the VLM keeps compact
-self-notes, which act as mission memory. A typical notes object contains:
-
-```json
-{
-  "mission_epoch": 7,
-  "instruction": "operator instruction",
-  "observations": ["desk visible in corridor, target not found"],
-  "visited_rooms": ["hall", "kitchen"],
-  "ruled_out": ["target not found in kitchen"],
-  "candidate_locations": [{"place": "left corridor", "prior": 0.6, "reason": "office context"}],
-  "open_subtasks": ["explore left corridor", "find target"],
-  "last_result": {"subtask": "explore", "status": "done"}
-}
-```
-
-The buffer is append-only after each subtask and observation. When it grows too
-large, older observations are summarized into `ruled_out`, `visited_rooms`, and
-merged candidate locations. The target budget is roughly 1.5-2k tokens for notes.
-
-### 3.3 Replanning Timing
-
-Replanning takes seconds, so it must overlap with current FLAT execution:
-
-- `replan_interval`: nominal replanning interval.
-- `T_lead`: start replanning before the expected end of the current subtask,
-  with `T_lead` at least as large as measured VLM p99 latency.
-- **single-in-flight**: only one VLM request may be active.
-- **commit point**: a completed plan is held as pending and adopted only when the
-  executive reaches a safe boundary.
-
-If the next plan is not ready by the commit point, the executive continues the
-default productive FLAT action. There is no reactive stall.
-
-### 3.4 Mode Switching and Degradation
-
-- **`vlm -> flat`**: on VLM timeout, edge loss, Wi-Fi loss, or circuit-breaker
-  open, the orchestrator stops being a subtask source. The executive continues
-  the current committed FLAT skill and then runs normal FLAT behavior.
-- **`flat -> vlm`**: when VLM/edge is available and enabled, the orchestrator can
-  take over at the next commit point.
-- **Instruction change**: this is ABORT-and-reset, not soft replan. The executive
-  increments `mission_epoch`, invalidates all in-flight UUIDs, preempts/stops the
-  current subtask, archives or resets old notes, and starts the new instruction.
-
-## 4. Safety and Time Windows
-
-Both modes share the same safety layer: `cmd_vel` watchdog, Nav2 Collision
-Monitor, real CiA-402 quick-stop (`0x6040`) on the RT `write()` path, per-cycle
-fault polling, and CAN bus-off handling.
-
-Clock synchronization must stay well inside these windows:
-
-- TF `transform_tolerance`: 0.2 s
-- depth-match tolerance: 0.35 s
-- target pixel age: 1.5 s
-
-VLM latency is not part of these windows because it is handled by lead-time and
-commit-point adoption.
-
-Relevant files:
-
-- `ar_project/scripts/target_pixel_to_goal.py`
-- `ar_project/src/embodied_robot_system.cpp`
-- `object_tracking/object_tracking/yoloe_image_segmentation.py`
-- `object_tracking/object_tracking/dino_mobilesam_image_segmentation.py`
-- `object_tracking/object_tracking/clip_image_segmentation.py`
+The historical [FLAT Baseline](../FLAT_BASELINE.md) and [Phase 2 Plan](../phase2_plan.md)
+describe earlier gates and intentions; neither replaces the current runbook.

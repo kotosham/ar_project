@@ -1,9 +1,13 @@
 # Wheeled-Robot Experiment Protocol
 
-This is a concise HIL experiment protocol comparing two object-search modes on a
-wheeled robot platform: `FLAT` and `VLM`.
+Physical comparison of FLAT, the base vision language module, and VLA, the
+modular vision-language-action system. VLA retains the runtime and log name
+`vlm`. There are five retained episodes per mode per scene, 50 episodes total.
+Simulation results are separate and are not included in these counts.
 
-Raw logs are attached separately:
+## Data and Procedure
+
+Raw event logs and CSV summaries are stored outside the source repositories:
 
 ```text
 ~/ros2_ws/experiment_logs/vlm_missions/vlm_scene_*.csv
@@ -12,183 +16,132 @@ Raw logs are attached separately:
 ~/ros2_ws/experiment_logs/flat_missions/flat_scene_*.jsonl
 ```
 
-Debug issues and fixes are tracked in:
+An episode is bounded by `mission_start` and `mission_end`. Warm-up or
+discarded development runs are not part of the retained five. Start conditions
+and maps were reset for repetition. Scene 5 FLAT includes two manually closed
+unsuccessful episodes; one start time was reconstructed, so those durations
+are not precise measurements.
 
-```text
-docs/VLM_HIL_TRIALS_ISSUES_LOG.md
-```
+The robot uses Pi navigation and control with laptop SLAM, frontier extraction,
+and GroundingDINO with MobileSAM. FLAT uses a continuous detector and fixed
+scan/frontier policy. VLA uses semantic request resolution, target/context
+observations, Qwen action selection, and execution guards. Both modes can
+retain a depth-backed metric target. See [Methodology](VLM_METHODOLOGY.md) and
+the [Issue Log](VLM_HIL_TRIALS_ISSUES_LOG.md).
 
-## System Summary
+## Scenes and Observed Behavior
 
-The prototype is a differential-drive wheeled robot with an onboard Raspberry Pi
-5 and an edge laptop. The Raspberry Pi runs motors/CAN, RealSense, `/scan`, EKF,
-Nav2, `map_odom_relay`, and `search_coordinator`. The edge laptop receives
-`/camera_edge/*`, runs RTAB-Map SLAM, the detector, dashboard/logger, and the VLM
-orchestrator.
+Raw scene numbers below are preserved; never renumber the existing filenames.
+Presentations that place scan reveal before visible-unmapped search swap scenes
+2 and 3 relative to these files.
 
-`FLAT` does not use Qwen. The Pi executive receives a target text, runs the
-continuous detector `/target_pixel`, performs a fixed overview
-`forward -> right -> left` when needed, then uses `ExploreFrontier` and Nav2. It
-has no semantic corridor selection.
+| Scene | Setup | Target and Observations |
+| ---: | --- | --- |
+| 1 | Visible, reachable | Drawer cabinet directly ahead. Both modes complete direct approach. |
+| 2 | Visible, unmapped | Distant office chair in the starting view. VLA retains the intended direction. In four FLAT runs invalid depth prevents a usable initial target; scan reveals a different chair. |
+| 3 | Scan reveal | Office chair revealed by a right turn. Both modes normally approach after scan; one FLAT under-turn leads to frontier exploration and a different chair. |
+| 4 | Corridor search | Office chair in the left corridor, absent during initial overview. VLA uses corridor context; FLAT follows geometric frontiers. |
+| 5 | Indirect request | Mixed furniture and sitting-related descriptions, not five identical prompts. VLA resolves detector phrases; FLAT sends the raw descriptions. |
 
-`VLM` uses Qwen as a reasoning module. The model receives the target text,
-Set-of-Mark frame, SLAM map view, target/context candidates, notes/memory, and
-previous action results. Qwen selects actions: approach a visible target, turn,
-short forward motion, semantic corridor exploration, detection refresh, or
-finish.
+Scene 4 VLA has one failure after a visual candidate lacks usable depth and
+does not establish a reliable metric lock. FLAT finds a chair in runs 1 and 5
+after extended non-semantic exploration; runs 2, 3, and 4 stop at furniture or
+a wall after suspicious detections and are manually unsuccessful.
 
-In scenes where the target is not initially visible, partial occlusion is allowed:
-the target may be found after a viewpoint change or while moving through a
-corridor. This matters for interpretation: the detector may see part of a chair,
-but without a valid depth point the robot cannot navigate to it.
+Scene 5 VLA episodes are operator-labelled successful. Two furniture
+descriptions resolve to `desk` and three sitting descriptions to chair-related
+targets. These labels do not prove correct drawer-cabinet disambiguation for
+every furniture request. FLAT's first three automatic completions are false
+detections; the last two episodes are unsuccessful frontier exploration.
 
-## Metrics
+## Metrics and Manual Labels
 
-`Success` is binary per run. It is `1` only if the robot reaches the correct
-ground-truth target object. For scenes with a specific intended object, reaching
-any object of the same class is not enough.
+**Success:** binary semantic outcome judged from observation, reported as a
+count out of five. Automatic mission completion is not ground truth. The
+intended object is required in scene 2; the retained scene 3 labels accept the
+other chair in its exploration run. This scene-specific difference is a
+limitation of the original annotation protocol, not a uniform instance-level
+success criterion.
 
-`Progress` is a manual estimate of how far the run advanced through the task. It
-captures not only the final FSM state, but also strategy quality: target
-detection, motion toward the correct area, target lock, correct corridor choice,
-and final approach to the intended object.
+**Progress:** a retrospective manual score including task advancement and
+strategy relevance. The levels used are 0, 0.25, 0.50, 0.75, and 1.00. Broadly,
+0 denotes no useful progress, 0.25 search without a reliable goal, 0.50 partial
+target-related progress, 0.75 substantial but incomplete or indirect progress,
+and 1.00 the expected complete strategy. The actual scene-specific labels
+below take precedence over that broad description. They are not blinded,
+independent annotations or normalized path efficiency.
 
-`D/P time (s)` is the characteristic detector/planning processing time:
+| Scene and Mode | Success Labels | Progress Labels |
+| --- | --- | --- |
+| 1 FLAT and VLA | [1, 1, 1, 1, 1] | [1, 1, 1, 1, 1] |
+| 2 FLAT | [0, 0, 0, 1, 0] | [0.50, 0.50, 0.50, 1.00, 0.50] |
+| 2 VLA | [1, 1, 1, 1, 1] | [1, 1, 1, 1, 1] |
+| 3 FLAT | [1, 1, 1, 1, 1] | [1.00, 1.00, 1.00, 0.50, 1.00] |
+| 3 VLA | [1, 1, 1, 1, 1] | [1, 1, 1, 1, 1] |
+| 4 FLAT | [1, 0, 0, 0, 1] | [0.75, 0.25, 0.25, 0.25, 0.75] |
+| 4 VLA | [1, 0, 1, 1, 1] | [1.00, 0.75, 1.00, 1.00, 1.00] |
+| 5 FLAT | [0, 0, 0, 0, 0] | [0.25, 0.25, 0.25, 0.25, 0.25] |
+| 5 VLA | [1, 1, 1, 1, 1] | [1, 1, 1, 1, 1] |
 
-```text
-FLAT = mean detector update time from DINO+MobileSAM continuous tracker
-VLM  = mean positive VLM planning latency from orchestrator step_result.latency_ms
-```
+## Final Success and Progress
 
-`D/P time` is not full mission duration. Full `mission_time_s` is stored in raw
-CSV/JSONL and includes turns, waits, Nav2, SLAM/map updates, and physical motion.
+Progress is mean ± sample SD, using denominator `n - 1`. SD describes
+dispersion, not a confidence interval or a range of feasible scores.
 
-For FLAT, detector runtime does not necessarily increase with semantic scene
-complexity. Empty frames and small false segments can be faster than stable masks
-of large objects. Therefore D/P time reflects detector update cost, not search
-quality.
-
-## Scenes
-
-| Scene | Setup | Target | Ground Truth |
-| ---: | --- | --- | --- |
-| 1 | Visible / reachable | drawer cabinet | Cabinet is directly in front of the robot and reachable on the map. |
-| 2 | Visible / unmapped | office chair | Chair is visible in the starting frame, but the target is outside/on the edge of the current map. |
-| 3 | Scan reveal | office chair | Chair is not visible forward, but appears after a simple turn. |
-| 4 | Corridor search | office chair | Chair is not found by initial scan; the robot must explore the left corridor. |
-| 5 | Semantic prompt | office chair / drawer cabinet | Target is given as a riddle, without the direct object name. |
-
-## Experiment Notes
-
-Scene 1 checks the basic visible approach. Both modes reliably reach the drawer
-cabinet. This is a sanity check for detector, depth, and Nav2.
-
-Scene 2 checks the case where the target is visible but the initial map does not
-allow direct approach. VLM preserves the semantic target and moves toward the
-initially visible chair. FLAT often loses it because of invalid depth and, after
-overview, approaches a random other chair. Therefore FLAT `success=1` is assigned
-only to the run that actually reached the originally visible chair; the others
-receive partial progress for finding an object of class `office chair`, but
-`success=0`.
-
-Scene 3 checks simple scan-based search. VLM deliberately uses overview and
-approaches the chair it finds. FLAT was also given fixed scan for fair comparison;
-one run under-rotated, entered frontier exploration, and found another chair, so
-progress is reduced while success remains positive for this scene.
-
-Scene 4 checks semantic exploration. VLM chooses the corridor using map and
-context objects, then searches for the chair in the chosen area. One VLM run
-failed because a 2D detection lacked valid depth: the target was seen but did not
-produce reliable `target_nav_lock` and was later lost. FLAT success happened only
-through random frontier wandering rather than meaningful left-corridor choice.
-FLAT runs 2, 3, and 4 are marked as negative success because the robot stopped at
-a wall/furniture after false or single suspicious target detections.
-
-Scene 5 checks semantic prompts. The target is described as a riddle instead of a
-direct class name. VLM uses a resolver to convert the description into several
-zero-shot detector phrases and then guides the robot to the found goal. All five
-VLM runs are labeled `success=1`, `progress=1`. FLAT is weak here because it has
-no resolver and sends the raw riddle text to the detector. In the first three
-FLAT runs, FSM reached `DONE`, but this is not counted as success: `DONE` came
-from detector noise/false target detections. In runs 4-5 the robot entered random
-frontier wandering without finding the target. All five FLAT scene 5 runs are
-manually labeled `success=0`, `progress=0.25`.
-
-## Manual Progress Rules Used
-
-Scene 2 FLAT:
-
-```text
-success  = [0, 0, 0, 1, 0]
-progress = [0.50, 0.50, 0.50, 1.00, 0.50]
-```
-
-Scene 3 FLAT:
-
-```text
-success  = [1, 1, 1, 1, 1]
-progress = [1.00, 1.00, 1.00, 0.50, 1.00]
-```
-
-Scene 4 FLAT:
-
-```text
-success  = [1, 0, 0, 0, 1]
-progress = [0.75, 0.25, 0.25, 0.25, 0.75]
-```
-
-Scene 4 VLM:
-
-```text
-success  = [1, 0, 1, 1, 1]
-progress = [1.00, 0.75, 1.00, 1.00, 1.00]
-```
-
-Scene 5 FLAT:
-
-```text
-success  = [0, 0, 0, 0, 0]
-progress = [0.25, 0.25, 0.25, 0.25, 0.25]
-```
-
-Scene 5 VLM:
-
-```text
-success  = [1, 1, 1, 1, 1]
-progress = [1.00, 1.00, 1.00, 1.00, 1.00]
-```
-
-## Final Success/Progress Table
-
-Success is reported as successful runs out of five. Progress is reported as
-`mean ± sample std` over five runs per scene.
-
-| Scene | Setup | FLAT Success, n/5 | FLAT Progress, mean ± SD | VLM Success, n/5 | VLM Progress, mean ± SD |
+| Scene | Setup | FLAT Success | FLAT Progress | VLA Success | VLA Progress |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | Visible / reachable | 5/5 | 1.00 ± 0.00 | 5/5 | 1.00 ± 0.00 |
-| 2 | Visible / unmapped | 1/5 | 0.60 ± 0.22 | 5/5 | 1.00 ± 0.00 |
+| 1 | Visible, reachable | 5/5 | 1.00 ± 0.00 | 5/5 | 1.00 ± 0.00 |
+| 2 | Visible, unmapped | 1/5 | 0.60 ± 0.22 | 5/5 | 1.00 ± 0.00 |
 | 3 | Scan reveal | 5/5 | 0.90 ± 0.22 | 5/5 | 1.00 ± 0.00 |
 | 4 | Corridor search | 2/5 | 0.45 ± 0.27 | 4/5 | 0.95 ± 0.11 |
-| 5 | Semantic prompt | 0/5 | 0.25 ± 0.00 | 5/5 | 1.00 ± 0.00 |
+| 5 | Indirect request | 0/5 | 0.25 ± 0.00 | 5/5 | 1.00 ± 0.00 |
+| All episodes | Five scenes | 13/25 | 0.64 ± 0.33 | 24/25 | 0.99 ± 0.05 |
 
-Processing-time means used for discussion:
+The overall SD is computed from the 25 individual scores per mode, not by
+averaging scene SDs. Because scene sizes are equal, the overall mean also
+equals the mean of the five scene means.
 
-| Scene | Setup | FLAT D/P time (s) | VLM D/P time (s) |
-| ---: | --- | ---: | ---: |
-| 1 | Visible / reachable | 0.48 | 1.18 |
-| 2 | Visible / unmapped | 0.38 | 1.14 |
-| 3 | Scan reveal | 0.22 | 1.16 |
-| 4 | Corridor search | 0.085 | 2.03 |
-| 5 | Semantic prompt | 0.07 | 1.35 |
+## Timing: Definitions and Limitation
+
+Mission duration includes scan, frame settling, inference, map updates,
+navigation, and physical motion. It is different from time to first action
+and from model processing time.
+
+VLA planning time is the mean of positive `plan.latency_ms` events; automatic
+zero-latency actions are excluded. In raw scene order, the means are 1.18,
+1.14, 1.16, 2.03, and 1.35 s. They exclude detector processing and motion.
+Scene 5's semantic resolver is another API call before `mission_start`;
+its cost is not included in those step-planning means.
+
+Historical FLAT values were taken from `detector_runtime_mean_s`, based on
+`/experiment/cv_runtime`. They were 0.48, 0.38, 0.22, 0.085, and 0.07 s.
+**These are not valid matched per-frame inference latency estimates:**
+
+- The DINO/MobileSAM backend returns zero runtime on its no-detection branch, although inference has run.
+- The tracker publishes a cumulative average, and logger aggregation averages those averages rather than independent frame samples.
+- Scene-dependent no-detection frequency can therefore depress the reported value, especially during prolonged unsuccessful search.
+
+Preserve the existing telemetry, but do not use it to claim a quantified speed
+advantage over VLA or compare detector speeds across scenes. A future benchmark
+must time every inference including misses, retain independent samples, and
+separate loading, detector, resolver, planner, and motion intervals. This
+documentation update does not change instrumentation or regenerate raw logs.
 
 ## Interpretation
 
-FLAT is faster at the detector-update level, but in complex scenes its behavior
-depends on geometry, random frontier exploration, and valid depth. If the target
-is visible as a 2D candidate but depth is invalid, FLAT cannot reason about where
-to move to reveal the map relative to that target.
+Visible reachable targets and scan-revealed targets give 10/10 successes in
+both modes. Across the other three conditions, retained labels give FLAT 3/15
+and VLA 14/15. The difference is consistent with semantic direction selection
+and request interpretation helping in the tested scenes, but also reflects
+depth availability, shared execution guards, and manual annotation choices.
 
-VLM is slower per decision/planning step, but better preserves the semantic goal,
-uses map and context objects to select a corridor, and avoids treating context
-objects as approach targets. In scenes 2 and 4, higher D/P time is offset by
-higher success/progress.
+FLAT is not unable to remember a target: it needs a valid metric point first.
+VLA can use visual and contextual information to change viewpoint when that
+point is unavailable, but it also needs depth for metric approach. Geometric
+frontier exploration is not literally random, although it can visit irrelevant
+areas without semantic ranking.
+
+Five episodes per condition, mixed semantic prompts, non-blinded progress
+scores, scene-specific success criteria, and biased FLAT timing limit
+generalization. The tables describe this retained physical series rather than
+a controlled isolation of Qwen's contribution.

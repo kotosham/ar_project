@@ -1,66 +1,57 @@
-# Transport Deployment - ROADMAP Phase 1.1
+# Physical Pi-to-Laptop Transport
 
-A single `rmw_zenoh` router runs on the edge host, multicast is **disabled**,
-each host gets 12 MB socket buffers, and Fast DDS (LARGE_DATA + Discovery Server)
-is kept as a fallback. This is the inter-host transport layer for the Pi-edge
-link; it replaces standard DDS multicast discovery, which overloads shared Wi-Fi
-and behaves poorly across subnets.
+The native hardware runbook uses `rmw_zenoh_cpp` with one router on the edge
+laptop and client sessions configured to reach it. Camera consumers on the
+laptop use the local relay rather than separate raw Pi subscriptions.
+See [Data Flow](../../docs/architecture/DATA_CONTRACTS.md).
 
-## Installation Targets
+This configuration is for **physical two-host deployment**. Single-host Gazebo
+has a separate environment prefix in the
+[Sim section](../../docs/RUNBOOK.md#2-sim).
 
-| Artifact | Edge host | Pi and any host running nodes |
-|---|---|---|
-| `zenoh_router_config.json5` | yes, `/etc/zenoh/` | - |
-| `rmw-zenoh-router.service` | yes, enable it | - |
-| `zenoh_session_config.json5` | yes, `/etc/zenoh/` | yes, `/etc/zenoh/` |
-| `transport_env.sh` | source it | source it |
-| `99-ros2-socket-buffers.conf` | yes, `/etc/sysctl.d/` | yes, `/etc/sysctl.d/` |
-| `fastdds-discovery-server.service` | fallback only | - |
+## Configuration Files
 
-All ROS nodes, including the router, must use the **same** `RMW_IMPLEMENTATION`.
+| Artifact | Placement |
+| --- | --- |
+| `zenoh_router_config.json5` | Edge router configuration under `/etc/zenoh/`. |
+| `rmw-zenoh-router.service` | Edge systemd service. |
+| `zenoh_session_config.json5` | Both hosts; replace the example router endpoint. |
+| `transport_env.sh` | Source after ROS overlays in every hardware terminal. |
+| `99-ros2-socket-buffers.conf` | Both hosts, if applying the supplied socket settings. |
+| `fastdds-discovery-server.service` | Optional alternate transport only. |
 
-## Startup (Primary Path: zenoh)
+From this directory, after checking the configuration for the host:
 
 ```bash
-# every host: OS socket buffers
-sudo cp 99-ros2-socket-buffers.conf /etc/sysctl.d/ && sudo sysctl --system
-
-# edge: install + start the single router
+sudo cp 99-ros2-socket-buffers.conf /etc/sysctl.d/
+sudo sysctl --system
 sudo install -d /etc/zenoh
-sudo cp zenoh_router_config.json5 zenoh_session_config.json5 /etc/zenoh/
-sudo cp rmw-zenoh-router.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now rmw-zenoh-router
-
-# every host: point sessions at the edge router and source the env
-#   edit zenoh_session_config.json5 (EDGE_HOST) OR set ZENOH_CONFIG_OVERRIDE
-source /opt/ros/jazzy/setup.bash
-source ~/ros2_ws/install/setup.bash
-source <repo>/deploy/transport/transport_env.sh
+sudo cp zenoh_session_config.json5 /etc/zenoh/
 ```
 
-## Fallback Path (Fast DDS)
-
-If `rmw_zenoh` is unavailable, switch every host to the Fast DDS block in
-`transport_env.sh` (`rmw_fastrtps_cpp` + `FASTDDS_BUILTIN_TRANSPORTS=LARGE_DATA`
-+ `ROS_DISCOVERY_SERVER`) and start `fastdds-discovery-server.service` on the
-edge host.
-
-## Smoke Test (Single Host)
-
-`smoke_test_zenoh.sh` starts the router with this configuration, then runs a
-publisher and subscriber as two separate sessions (multicast disabled, both
-connected to the local router). It confirms that messages pass **through the
-router**, meaning discovery works without multicast. Run it in WSL:
+On the edge router host additionally:
 
 ```bash
-bash deploy/transport/smoke_test_zenoh.sh
+sudo cp zenoh_router_config.json5 /etc/zenoh/
+sudo cp rmw-zenoh-router.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now rmw-zenoh-router
 ```
 
-## Verified and Pending
+Set the correct router address in the session configuration, or use the
+`ZENOH_CONFIG_OVERRIDE` example in `transport_env.sh`. All participating ROS
+processes must use compatible middleware, domain, and session settings.
+[Clock synchronization](../time_sync/README.md) is configured separately.
 
-- **Verified (single host, WSL):** configs load, the router starts, and with
-  multicast + gossip disabled pub/sub delivery works only through the router.
-  The setup matches the installed `rmw_zenoh_cpp` defaults.
-- **Pending (requires two hosts: Pi + edge, ROADMAP Phase 1.2 / 6):** measured
-  inter-host jitter within the 0.2 s (TF), 0.35 s (depth-match), and 1.5 s
-  (pixel-age) budgets. This requires `chrony` (Phase 1.2) and real Wi-Fi.
+## Checks and Alternative Transport
+
+`smoke_test_zenoh.sh` tests routing on one host. It does not establish
+cross-host delay, bandwidth capacity, or behavior under camera load.
+
+The commented Fast DDS block in `transport_env.sh` provides an alternative
+using LARGE_DATA and a discovery server. Switching requires coordinated settings
+on every host; do not mix the two prefixes in one experiment.
+
+Check actual endpoint counts and stamps while SLAM and detection run.
+`Unable to push non droppable network message` can indicate congestion or a
+failed transport path; it is not solved solely by increasing image age limits.
